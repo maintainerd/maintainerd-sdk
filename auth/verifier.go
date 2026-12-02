@@ -260,15 +260,19 @@ func htuMatches(htu string, r *http.Request) bool {
 	return strings.EqualFold(u.Scheme, scheme) && strings.EqualFold(u.Host, r.Host) && path == r.URL.Path
 }
 
-// HasScope reports whether the token carries the given scope or permission. Both
-// are read because Auth puts client-granted scopes in "scope" and role-granted
-// permissions in "permissions"; reading one would refuse half the valid callers.
-func (c *Claims) HasScope(scope string) bool {
-	for _, list := range [][]string{c.Scopes, c.Permissions} {
-		for _, s := range list {
-			if s == scope {
-				return true
-			}
+// HasScope reports whether the "scope" claim carries scope. Scope is what the client
+// was allowed to ask for (client delegation), not what the caller holds; use
+// HasPermission for an entitlement check (ECO-019).
+func (c *Claims) HasScope(scope string) bool { return contains(c.Scopes, scope) }
+
+// HasPermission reports whether the "permissions" claim (role- and client-granted,
+// resolved by Auth for this API's audience) carries perm.
+func (c *Claims) HasPermission(perm string) bool { return contains(c.Permissions, perm) }
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
 		}
 	}
 	return false
@@ -312,13 +316,23 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 }
 
 // RequireScope wraps a handler so it runs only when the verified token (placed
-// by Middleware) carries the given scope or permission; otherwise it 403s. Chain it
-// after Middleware: v.Middleware(auth.RequireScope("core:admin", handler)).
+// by Middleware) carries the given scope; otherwise it 403s. Chain it after
+// Middleware: v.Middleware(auth.RequireScope("orders:read", handler)).
 func RequireScope(scope string, next http.Handler) http.Handler {
+	return require(func(c *Claims) bool { return c.HasScope(scope) }, scope, next)
+}
+
+// RequirePermission is RequireScope for the "permissions" claim: the check to use
+// for authorization, since only Auth-resolved permissions say what the caller holds.
+func RequirePermission(perm string, next http.Handler) http.Handler {
+	return require(func(c *Claims) bool { return c.HasPermission(perm) }, perm, next)
+}
+
+func require(ok func(*Claims) bool, name string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		claims, ok := FromContext(r.Context())
-		if !ok || !claims.HasScope(scope) {
-			writeAuthError(w, http.StatusForbidden, `Bearer error="insufficient_scope", scope="`+scope+`"`, "insufficient scope")
+		claims, found := FromContext(r.Context())
+		if !found || !ok(claims) {
+			writeAuthError(w, http.StatusForbidden, `Bearer error="insufficient_scope", scope="`+name+`"`, "insufficient scope")
 			return
 		}
 		next.ServeHTTP(w, r)

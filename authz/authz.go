@@ -185,7 +185,8 @@ type Principal struct {
 	// Scopes is the raw claim list exactly as minted, preserved so scope-only checks
 	// (HasScope) and audit logging see what the token actually said.
 	Scopes []string
-	// Grants is Scopes parsed into the grant grammar.
+	// Grants is the "permissions" entries parsed into the grant grammar. Scope
+	// entries never grant.
 	Grants []Grant
 	// BlanketActions are the SERVICE's own blanket actions — e.g. "secret:Admin" —
 	// which cover every required action when granted. WildcardAction is always

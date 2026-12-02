@@ -274,10 +274,9 @@ func TestHasActionIgnoresResourceScope(t *testing.T) {
 // Claim shapes
 // ---------------------------------------------------------------------------
 
-// TestPrincipalFromClaimsReadsBothClaimShapes. Auth mints entitlements as a
-// space-separated "scope" string AND as a "permissions" array depending on how the
-// grant was issued. A PEP that reads only one silently authorizes half the fleet.
-func TestPrincipalFromClaimsReadsBothClaimShapes(t *testing.T) {
+// TestPrincipalFromClaimsGrantsFromPermissionsOnly. "scope" is kept verbatim for
+// HasScope, but only the "permissions" array grants (ECO-019).
+func TestPrincipalFromClaimsGrantsFromPermissionsOnly(t *testing.T) {
 	c := &auth.Claims{
 		Subject: "user-1",
 		Tenant:  "acme",
@@ -307,8 +306,8 @@ func TestPrincipalFromClaimsReadsBothClaimShapes(t *testing.T) {
 	if !p.HasScope(permReadMetadata) || !p.HasScope(permPutSecret) {
 		t.Errorf("Scopes = %v, want the raw claim entries from both shapes", p.Scopes)
 	}
-	if !p.Allows(permReadMetadata, prodPassword) {
-		t.Error("the scope-string grant must authorize")
+	if p.Allows(permReadMetadata, prodPassword) || p.HasAction(permReadMetadata) {
+		t.Error("a scope string must not authorize (ECO-019)")
 	}
 	if !p.Allows(permPutSecret, prodPassword) {
 		t.Error("the permissions-array grant must authorize")
@@ -318,6 +317,19 @@ func TestPrincipalFromClaimsReadsBothClaimShapes(t *testing.T) {
 	}
 	if p.Allows(permGetSecret, prodPassword) {
 		t.Error("the scoped permissions-array grant must stay inside its pattern")
+	}
+}
+
+// ECO-019: "*" or a blanket action in "scope" grants nothing; in "permissions" it does.
+func TestScopeWildcardDoesNotGrant(t *testing.T) {
+	fromScope := PrincipalFromClaims(&auth.Claims{Scopes: []string{WildcardAction}, Raw: jwt.MapClaims{}})
+	fromScope.BlanketActions = testMap.BlanketActions
+	if fromScope.Allows(permGetSecret, prodPassword) {
+		t.Error("a wildcard in scope authorized")
+	}
+	fromPerms := PrincipalFromClaims(&auth.Claims{Raw: jwt.MapClaims{ClaimPermissions: []any{WildcardAction}}})
+	if !fromPerms.Allows(permGetSecret, prodPassword) {
+		t.Error("a wildcard in permissions did not authorize")
 	}
 }
 

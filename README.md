@@ -54,8 +54,10 @@ fails the call with its own error; no anonymous request is sent.
   Only access tokens pass (`token_type` `access_token`/`DPoP`; ID, refresh and
   logout tokens are refused); RS256, PS256 and ES256 are accepted; exp/nbf get a
   30s leeway (`Verifier.Leeway`). `Claims.Tenant` is Auth's `tenant_id`.
-  `Claims.HasScope` + `auth.RequireScope` match the `scope` claim and the
-  `permissions` array, so role-granted permissions authorize too.
+  `Claims.HasPermission` + `auth.RequirePermission` check the `permissions`
+  array (what the caller holds); `Claims.HasScope` + `auth.RequireScope` check
+  only the `scope` claim (what the client may ask for). `sdk/authz` grants from
+  `permissions` only; a scope string never authorizes.
 - **DPoP**: a DPoP-bound token (`cnf.jkt`) is refused as `Bearer`; `Middleware`
   accepts `Authorization: DPoP <token>` with a valid `DPoP` proof (RFC 9449).
   Errors carry `WWW-Authenticate` per RFC 6750. `Verifier.Ready()` reports whether
@@ -152,15 +154,16 @@ structured permission claims. A permission string is not globally unique; the SD
 after the token has passed issuer/audience verification and, when configured, the MRN service
 segment matches the service being accessed.
 
-**The grant grammar.** One entry of a token's `scope` / `permissions` claim:
+**The grant grammar.** One entry of a token's `permissions` claim:
 
 | Form | Meaning |
 |---|---|
 | `secret:ReadMetadata` | the action, **service-wide** (equivalent to `=mrn:secret:*:*:*`) |
 | `secret:GetSecret=mrn:secret:acme:billing:secret/staging/*` | the action, **narrowed** to the MRN pattern |
 
-Both claim shapes Auth can mint are read — the space-separated `scope` string *and*
-the `permissions` array. Reading only one silently authorizes half the fleet.
+Only the `permissions` array grants. Auth resolves it from roles and client
+permissions for the token's API audience. The `scope` string is the client's
+operator-edited allow-list, so a `core:admin` or `*` placed there grants nothing.
 
 **Service-to-service and browser-to-backend are checked distinctly.** A permission
 answers *"may this principal do X"*; the **actor kind** answers *"should this class of
