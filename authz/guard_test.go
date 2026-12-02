@@ -557,6 +557,18 @@ func TestResolveFailsTheBootWhenConfiguredButUnusable(t *testing.T) {
 	}
 }
 
+// ECO-010: a plaintext JWKS URL is refused outside development.
+func TestResolveRefusesPlaintextJWKSOutsideDevelopment(t *testing.T) {
+	cfg := Config{JWKSURL: "http://maintainerd-auth:8081/.well-known/jwks.json", Issuer: "https://auth", Audience: "secret"}
+	if _, err := Resolve(context.Background(), cfg, testMap); err == nil || !strings.Contains(err.Error(), EnvJWKSURL) {
+		t.Fatalf("Resolve(http JWKS, production) err = %v, want an error naming %s", err, EnvJWKSURL)
+	}
+	cfg.Development = true
+	if g, err := Resolve(context.Background(), cfg, testMap); err != nil || g.Mode != ModeEnforced {
+		t.Fatalf("Resolve(http JWKS, development) = %v, %v; want enforced", g.Mode, err)
+	}
+}
+
 func TestModeString(t *testing.T) {
 	for mode, want := range map[Mode]string{
 		ModeEnforced:    "enforced",
