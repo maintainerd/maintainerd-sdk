@@ -61,6 +61,8 @@ fails the call with its own error; no anonymous request is sent.
   `permissions` only; a scope string never authorizes.
 - **DPoP**: a DPoP-bound token (`cnf.jkt`) is refused as `Bearer`; `Middleware`
   accepts `Authorization: DPoP <token>` with a valid `DPoP` proof (RFC 9449).
+  Proof replay is tracked per process; set `Verifier.ReplayCache` (e.g. Redis
+  `SET NX` with an expiry) so replicas share it.
   Errors carry `WWW-Authenticate` per RFC 6750. `Verifier.Ready()` reports whether
   Auth's keys are loaded (use it in readiness probes).
 - **Callers attach a token** via `Credentials` (the SigV4 analog):

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,4 +275,39 @@ func TestMiddleware(t *testing.T) {
 			}
 		}
 	})
+}
+
+type mapReplayCache struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (m *mapReplayCache) Store(_ context.Context, id string, _ time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.seen[id] {
+		return false, nil
+	}
+	m.seen[id] = true
+	return true, nil
+}
+
+// ECO-033: replicas sharing a ReplayCache refuse a proof another replica accepted.
+func TestSharedReplayCache(t *testing.T) {
+	shared := &mapReplayCache{seen: map[string]bool{}}
+	a, b := newTestVerifier(t), newTestVerifier(t)
+	a.ReplayCache, b.ReplayCache = shared, shared
+	client, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	bound := mint(t, jwt.SigningMethodRS256, with(accessClaims(), "token_type", "DPoP", "cnf", map[string]any{"jkt": jkt(client)}))
+	const url = "http://api.example/orders"
+	proof := dpopProof(t, client, "GET", url, bound)
+	for i, v := range []*Verifier{a, b} {
+		r := httptest.NewRequest("GET", url, nil)
+		r.Header.Set("Authorization", "DPoP "+bound)
+		r.Header.Set("DPoP", proof)
+		_, err := v.VerifyRequest(r)
+		if (err == nil) != (i == 0) {
+			t.Fatalf("replica %d: err = %v", i, err)
+		}
+	}
 }
