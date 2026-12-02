@@ -2,6 +2,7 @@ package authz
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	"github.com/maintainerd/sdk/auth"
@@ -14,6 +15,11 @@ const (
 	// how the grant was issued, so a PEP that reads only one of the two silently
 	// authorizes half the tokens in the fleet.
 	ClaimPermissions = "permissions"
+	// ClaimPermissionsByService is the service-keyed form of the same entitlements.
+	// A resource server MUST read only the bucket matching its configured service
+	// identity; this keeps same-named actions like "users:read:all" from colliding
+	// across services when a token format carries more than one service's grants.
+	ClaimPermissionsByService = "permissions_by_service"
 	// ClaimSubjectType is Auth's principal-kind claim. Auth stamps it on every
 	// NON-INTERACTIVE token it mints ("service" and "client" for the client-credentials
 	// grant, "device" for RFC 8628, "ciba" for OIDC CIBA, "exchange" for RFC 8693) and
@@ -26,7 +32,8 @@ const (
 	// service behind it, and it is on Auth's reserved-claim list so a client-configured
 	// claim mapper cannot forge one.
 	ClaimService = "svc"
-	// ClaimTenantSlug is Auth's tenant claim on tokens that do not use "tenant".
+	// ClaimTenantSlug is a fallback tenant claim for non-Auth tokens; Auth itself mints
+	// only tenant_id, which auth.Claims.Tenant already carries.
 	ClaimTenantSlug = "tenant_slug"
 )
 
@@ -54,12 +61,24 @@ var humanSubjectTypes = map[string]struct{}{
 // Resolve wires this automatically; use it directly only when the verifier is built
 // elsewhere.
 func SDKVerify(v *auth.Verifier) VerifyFunc {
-	return func(_ context.Context, token string) (*Principal, error) {
-		c, err := v.Verify(token)
+	return SDKVerifyForService(v, "")
+}
+
+// SDKVerifyForService adapts an sdk/auth.Verifier and filters service-keyed
+// permission claims to the named service. The verifier still performs the primary
+// security boundary: issuer and audience validation. The service name only selects
+// the matching bucket when Auth mints structured permission claims.
+func SDKVerifyForService(v *auth.Verifier, service string) VerifyFunc {
+	return func(ctx context.Context, token string) (*Principal, error) {
+		verify := v.Verify
+		if r, ok := ctx.Value(httpRequestKey{}).(*http.Request); ok {
+			verify = func(string) (*auth.Claims, error) { return v.VerifyRequest(r) } // Bearer or DPoP+proof
+		}
+		c, err := verify(token)
 		if err != nil {
 			return nil, err
 		}
-		return PrincipalFromClaims(c), nil
+		return PrincipalFromClaimsForService(c, service), nil
 	}
 }
 
@@ -73,19 +92,22 @@ func SDKVerify(v *auth.Verifier) VerifyFunc {
 // policy bundle, a test double) produces an identical Principal instead of
 // re-deriving the mapping.
 func PrincipalFromClaims(c *auth.Claims) *Principal {
+	return PrincipalFromClaimsForService(c, "")
+}
+
+// PrincipalFromClaimsForService is PrincipalFromClaims plus service-bucket
+// filtering. Flat "permissions" are already scoped by the verified token audience;
+// "permissions_by_service" is intentionally ignored unless the caller supplies the
+// service identity that owns the bucket.
+func PrincipalFromClaimsForService(c *auth.Claims, service string) *Principal {
 	if c == nil {
 		return nil
 	}
-	p := &Principal{Subject: c.Subject, Tenant: c.Tenant}
+	p := &Principal{Subject: c.Subject, Tenant: c.Tenant, ResourceService: strings.TrimSpace(service)}
 
 	p.Scopes = append(p.Scopes, c.Scopes...)
-	if raw, ok := c.Raw[ClaimPermissions].([]any); ok {
-		for _, entry := range raw {
-			if s, ok := entry.(string); ok && strings.TrimSpace(s) != "" {
-				p.Scopes = append(p.Scopes, s)
-			}
-		}
-	}
+	appendClaimStrings(&p.Scopes, c.Raw[ClaimPermissions])
+	appendServiceClaimStrings(&p.Scopes, c.Raw[ClaimPermissionsByService], service)
 	p.Grants = ParseGrants(p.Scopes)
 	p.Kind = ActorKindFromClaims(c.Raw)
 
@@ -95,6 +117,36 @@ func PrincipalFromClaims(c *auth.Claims) *Principal {
 		}
 	}
 	return p
+}
+
+func appendServiceClaimStrings(dst *[]string, raw any, service string) {
+	service = strings.TrimSpace(service)
+	if service == "" {
+		return
+	}
+	switch m := raw.(type) {
+	case map[string]any:
+		appendClaimStrings(dst, m[service])
+	case map[string][]string:
+		appendClaimStrings(dst, m[service])
+	}
+}
+
+func appendClaimStrings(dst *[]string, raw any) {
+	switch values := raw.(type) {
+	case []any:
+		for _, entry := range values {
+			if s, ok := entry.(string); ok && strings.TrimSpace(s) != "" {
+				*dst = append(*dst, s)
+			}
+		}
+	case []string:
+		for _, entry := range values {
+			if strings.TrimSpace(entry) != "" {
+				*dst = append(*dst, entry)
+			}
+		}
+	}
 }
 
 // ActorKindFromClaims classifies a verified token as a machine identity or a human,

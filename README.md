@@ -28,9 +28,11 @@ Two distinct concerns, kept separate:
 
 ```go
 client, _ := sdk.New(ctx, sdk.Config{
-    SecretAddr:  "localhost:9092",             // maintainerd-secret (a product service)
-    AuthJWKSURL: "https://auth.local/.well-known/jwks.json",
-    Credentials: sdk.StaticToken(serviceToken), // attached to every call
+    SecretAddr:   "localhost:9092",             // maintainerd-secret (a product service)
+    AuthJWKSURL:  "https://identity-api.auth.local/.well-known/jwks.json",
+    AuthIssuer:   "https://identity-api.auth.local", // auth's APP_PUBLIC_HOSTNAME (discovery "issuer")
+    AuthAudience: "orders-api",                      // this API's identifier
+    Credentials:  sdk.StaticToken(serviceToken), // attached to every call
 })
 defer client.Close()
 
@@ -40,9 +42,18 @@ val, _ := client.Secret.Get(ctx, "db/password")
 ### Identity — verifying and authenticating
 
 - **Callees verify** with `client.Auth` (or `auth.Verifier`): a JWKS/JWT check
-  against Auth's public keys. It needs only Auth's JWKS URL, never the Auth
-  codebase. `Claims.HasScope` + `auth.RequireScope` authorize, not just
-  authenticate.
+  against Auth's public keys. It needs Auth's JWKS URL, issuer and your API's
+  audience (all three are required: Auth signs every tenant's and client's tokens
+  with one key, so without `aud` any of them would pass), never the Auth codebase.
+  Only access tokens pass (`token_type` `access_token`/`DPoP`; ID, refresh and
+  logout tokens are refused); RS256, PS256 and ES256 are accepted; exp/nbf get a
+  30s leeway (`Verifier.Leeway`). `Claims.Tenant` is Auth's `tenant_id`.
+  `Claims.HasScope` + `auth.RequireScope` match the `scope` claim and the
+  `permissions` array, so role-granted permissions authorize too.
+- **DPoP**: a DPoP-bound token (`cnf.jkt`) is refused as `Bearer`; `Middleware`
+  accepts `Authorization: DPoP <token>` with a valid `DPoP` proof (RFC 9449).
+  Errors carry `WWW-Authenticate` per RFC 6750. `Verifier.Ready()` reports whether
+  Auth's keys are loaded (use it in readiness probes).
 - **Callers attach a token** via `Credentials` (the SigV4 analog):
   - `StaticToken` / `Anonymous`
   - `ClientCredentials` — OAuth2 client_credentials (a secret-holding client)
@@ -115,6 +126,7 @@ guard, err := authz.Resolve(ctx, authz.Config{
     JWKSURL: jwksURL, Issuer: issuer, Audience: audience,
     Development: appEnv == "development",
     Service:     "secret",
+    ServiceMRN:  "mrn:secret:maintainerd::service/secret-1",
 }, perms)
 guard.LogBanner()
 
@@ -128,6 +140,11 @@ grpc.NewServer(
 p, _ := authz.FromContext(r.Context())
 if !p.Allows("secret:GetSecret", targetMRN) { /* 403 */ }
 ```
+
+`Audience` is the hard resource-API boundary and `Service` is the service bucket selected from
+structured permission claims. A permission string is not globally unique; the SDK checks it only
+after the token has passed issuer/audience verification and, when configured, the MRN service
+segment matches the service being accessed.
 
 **The grant grammar.** One entry of a token's `scope` / `permissions` claim:
 

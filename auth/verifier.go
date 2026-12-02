@@ -7,53 +7,136 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
 // Claims is the validated identity of a caller.
 type Claims struct {
 	Subject string
-	Tenant  string
-	Scopes  []string
-	Raw     jwt.MapClaims
+	// Tenant is Auth's tenant_id claim (the tenant UUID); a legacy "tenant" claim is
+	// read only when tenant_id is absent.
+	Tenant string
+	// Scopes is the space-separated "scope" claim.
+	Scopes []string
+	// Permissions is the "permissions" array Auth mints from the caller's roles when
+	// the token was requested for an API audience.
+	Permissions []string
+	Raw         jwt.MapClaims
 }
 
-// Verifier validates JWTs against a JWKS endpoint (Auth's public keys), with
-// automatic key rotation handled by the JWKS cache.
+// DefaultLeeway is the clock skew tolerated on exp/nbf/iat. Auth stamps nbf = iat =
+// the issuing second and validates its own tokens with the same 30s.
+const DefaultLeeway = 30 * time.Second
+
+// Errors a caller can branch on. Every other verification failure is a plain error.
+var (
+	// ErrNoToken means the request carried no Bearer or DPoP credential.
+	ErrNoToken = errors.New("auth: missing bearer token")
+	// ErrNotAccessToken means a validly signed token that is not an access token
+	// (an ID, refresh or back-channel logout token).
+	ErrNotAccessToken = errors.New("auth: token is not an access token")
+	// ErrDPoPBound means a DPoP-bound token (cnf.jkt) was presented without the
+	// DPoP scheme and a valid proof (RFC 9449 §7.1).
+	ErrDPoPBound = errors.New("auth: DPoP-bound token requires the DPoP scheme and a valid proof")
+)
+
+// Verifier validates Auth access tokens against Auth's JWKS. Keys are cached and
+// refetched on rotation (see jwksCache).
 type Verifier struct {
-	jwks     keyfunc.Keyfunc
+	// Leeway is the clock skew tolerated on exp/nbf/iat; NewVerifier sets
+	// DefaultLeeway. Change it before the verifier is shared between goroutines.
+	Leeway time.Duration
+
+	jwks     *jwksCache
 	issuer   string
 	audience string
+
+	proofsMu sync.Mutex
+	proofs   map[string]time.Time // seen DPoP proof thumbprint:jti → expiry (replay guard)
 }
 
-// NewVerifier builds a Verifier that fetches and caches Auth's JWKS. issuer and
-// audience are optional extra checks ("" to skip).
+// NewVerifier builds a Verifier for Auth's access tokens. issuer (Auth's
+// APP_PUBLIC_HOSTNAME, the discovery "issuer") and audience (this API's identifier)
+// are required: Auth signs every tenant's and every client's tokens with one key, so
+// without them any token Auth ever issued would pass.
+//
+// The first JWKS fetch happens here; if Auth is not up yet that is tolerated and the
+// keys are fetched on the first token (retried at most every 10s). Ready reports
+// whether keys are loaded.
 func NewVerifier(ctx context.Context, jwksURL, issuer, audience string) (*Verifier, error) {
-	if jwksURL == "" {
-		return nil, errors.New("auth: jwksURL is required")
+	if jwksURL == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(audience) == "" {
+		return nil, errors.New("auth: jwksURL, issuer and audience are all required")
 	}
-	jwks, err := keyfunc.NewDefaultCtx(ctx, []string{jwksURL})
+	if u, err := url.Parse(jwksURL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("auth: invalid jwksURL %q", jwksURL)
+	}
+	jwks := &jwksCache{url: jwksURL, hc: &http.Client{Timeout: 5 * time.Second}}
+	jwks.mu.Lock()
+	_ = jwks.refreshLocked(ctx)
+	jwks.mu.Unlock()
+	return &Verifier{Leeway: DefaultLeeway, jwks: jwks, issuer: issuer, audience: audience}, nil
+}
+
+// Verify validates a token presented with the Bearer scheme and returns its claims.
+// A DPoP-bound token is refused here; use VerifyRequest (or Middleware) for those.
+func (v *Verifier) Verify(token string) (*Claims, error) {
+	c, err := v.verifyAccessToken(token)
 	if err != nil {
 		return nil, err
 	}
-	return &Verifier{jwks: jwks, issuer: issuer, audience: audience}, nil
+	if _, bound := c.Raw["cnf"]; bound {
+		return nil, ErrDPoPBound
+	}
+	return c, nil
 }
 
-// Verify validates a bearer token and returns its claims.
-func (v *Verifier) Verify(token string) (*Claims, error) {
-	opts := []jwt.ParserOption{jwt.WithValidMethods([]string{"RS256", "ES256"})}
-	if v.issuer != "" {
-		opts = append(opts, jwt.WithIssuer(v.issuer))
+// VerifyRequest validates the credential on an HTTP request: "Bearer <token>", or
+// "DPoP <token>" plus a DPoP proof header bound to that token and this request
+// (RFC 9449 §4.3, §7.1).
+func (v *Verifier) VerifyRequest(r *http.Request) (*Claims, error) {
+	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	token = strings.TrimSpace(token)
+	switch {
+	case token == "":
+		return nil, ErrNoToken
+	case strings.EqualFold(scheme, "Bearer"):
+		return v.Verify(token)
+	case strings.EqualFold(scheme, "DPoP"):
+		c, err := v.verifyAccessToken(token)
+		if err != nil {
+			return nil, err
+		}
+		if err := v.checkDPoPProof(r, token, c.Raw); err != nil {
+			return nil, err
+		}
+		return c, nil
 	}
-	if v.audience != "" {
-		opts = append(opts, jwt.WithAudience(v.audience))
-	}
-	parsed, err := jwt.Parse(token, v.jwks.Keyfunc, opts...)
+	return nil, ErrNoToken
+}
+
+func (v *Verifier) verifyAccessToken(token string) (*Claims, error) {
+	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) {
+		kid, _ := t.Header["kid"].(string)
+		return v.jwks.key(context.Background(), kid)
+	},
+		jwt.WithValidMethods([]string{"RS256", "PS256", "ES256"}),
+		jwt.WithIssuer(v.issuer),
+		jwt.WithAudience(v.audience),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuedAt(),
+		jwt.WithLeeway(v.Leeway),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -61,24 +144,131 @@ func (v *Verifier) Verify(token string) (*Claims, error) {
 	if !ok || !parsed.Valid {
 		return nil, errors.New("auth: invalid token")
 	}
-	c := &Claims{Raw: mc}
-	if sub, _ := mc["sub"].(string); sub != "" {
-		c.Subject = sub
+	// Auth signs ID, refresh and logout tokens with the same key, iss and (often) aud;
+	// only token_type tells them apart. Same rule as Auth's IsAccessTokenType.
+	if tt, _ := mc["token_type"].(string); tt != "access_token" && tt != "DPoP" {
+		return nil, ErrNotAccessToken
 	}
-	if t, _ := mc["tenant"].(string); t != "" {
-		c.Tenant = t
+	c := &Claims{Raw: mc}
+	c.Subject, _ = mc["sub"].(string)
+	if c.Tenant, _ = mc["tenant_id"].(string); c.Tenant == "" {
+		c.Tenant, _ = mc["tenant"].(string)
 	}
 	if scope, _ := mc["scope"].(string); scope != "" {
 		c.Scopes = strings.Fields(scope)
 	}
+	if perms, ok := mc["permissions"].([]any); ok {
+		for _, p := range perms {
+			if s, ok := p.(string); ok && s != "" {
+				c.Permissions = append(c.Permissions, s)
+			}
+		}
+	}
 	return c, nil
 }
 
-// HasScope reports whether the token carries the given scope/permission.
+// DPoP proof freshness, matching Auth's own validator (internal/platform/dpop).
+const (
+	dpopProofMaxAge = 5 * time.Minute
+	dpopProofSkew   = 30 * time.Second
+)
+
+func (v *Verifier) checkDPoPProof(r *http.Request, token string, claims jwt.MapClaims) error {
+	cnf, _ := claims["cnf"].(map[string]any)
+	jkt, _ := cnf["jkt"].(string)
+	proofs := r.Header.Values("DPoP")
+	if jkt == "" || len(proofs) != 1 {
+		return ErrDPoPBound
+	}
+	var key jwk
+	parsed, err := jwt.Parse(proofs[0], func(t *jwt.Token) (any, error) {
+		if typ, _ := t.Header["typ"].(string); typ != "dpop+jwt" {
+			return nil, errors.New("auth: DPoP proof typ must be dpop+jwt")
+		}
+		raw, _ := json.Marshal(t.Header["jwk"])
+		if err := json.Unmarshal(raw, &key); err != nil {
+			return nil, errors.New("auth: DPoP proof has no jwk")
+		}
+		return key.publicKey()
+	}, jwt.WithValidMethods([]string{"RS256", "PS256", "ES256"}))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDPoPBound, err)
+	}
+	mc, _ := parsed.Claims.(jwt.MapClaims)
+	jti, _ := mc["jti"].(string)
+	htm, _ := mc["htm"].(string)
+	htu, _ := mc["htu"].(string)
+	ath, _ := mc["ath"].(string)
+	iat, _ := mc.GetIssuedAt()
+	sum := sha256.Sum256([]byte(token))
+	switch {
+	case key.thumbprint() != jkt:
+		return fmt.Errorf("%w: proof key does not match cnf.jkt", ErrDPoPBound)
+	case jti == "" || iat == nil:
+		return fmt.Errorf("%w: proof lacks jti or iat", ErrDPoPBound)
+	case !strings.EqualFold(htm, r.Method) || !htuMatches(htu, r):
+		return fmt.Errorf("%w: proof htm/htu do not match the request", ErrDPoPBound)
+	case time.Since(iat.Time) > dpopProofMaxAge || time.Until(iat.Time) > dpopProofSkew:
+		return fmt.Errorf("%w: proof is stale or from the future", ErrDPoPBound)
+	case ath != base64.RawURLEncoding.EncodeToString(sum[:]):
+		return fmt.Errorf("%w: proof ath does not match the token", ErrDPoPBound)
+	}
+	return v.markProofUsed(jkt + ":" + jti)
+}
+
+// markProofUsed rejects a proof seen before inside its freshness window.
+// shortcut: in-memory per process, so replicas do not share it; use a shared store
+// (as Auth does) if a replayed proof across replicas matters.
+func (v *Verifier) markProofUsed(id string) error {
+	v.proofsMu.Lock()
+	defer v.proofsMu.Unlock()
+	now := time.Now()
+	if v.proofs == nil {
+		v.proofs = map[string]time.Time{}
+	}
+	if exp, seen := v.proofs[id]; seen && now.Before(exp) {
+		return fmt.Errorf("%w: proof replayed", ErrDPoPBound)
+	}
+	for k, exp := range v.proofs {
+		if now.After(exp) {
+			delete(v.proofs, k)
+		}
+	}
+	v.proofs[id] = now.Add(dpopProofMaxAge + dpopProofSkew)
+	return nil
+}
+
+// htuMatches compares the proof's htu with the request URL, ignoring query and
+// fragment (RFC 9449 §4.3). The scheme comes from TLS or X-Forwarded-Proto, so a
+// TLS-terminating proxy in front of the service still matches.
+func htuMatches(htu string, r *http.Request) bool {
+	u, err := url.Parse(htu)
+	if err != nil {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if p, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ","); p != "" {
+		scheme = strings.TrimSpace(p)
+	}
+	path := u.Path
+	if path == "" {
+		path = "/"
+	}
+	return strings.EqualFold(u.Scheme, scheme) && strings.EqualFold(u.Host, r.Host) && path == r.URL.Path
+}
+
+// HasScope reports whether the token carries the given scope or permission. Both
+// are read because Auth puts client-granted scopes in "scope" and role-granted
+// permissions in "permissions"; reading one would refuse half the valid callers.
 func (c *Claims) HasScope(scope string) bool {
-	for _, s := range c.Scopes {
-		if s == scope {
-			return true
+	for _, list := range [][]string{c.Scopes, c.Permissions} {
+		for _, s := range list {
+			if s == scope {
+				return true
+			}
 		}
 	}
 	return false
@@ -102,19 +292,19 @@ func FromContext(ctx context.Context) (*Claims, bool) {
 	return c, ok
 }
 
-// Middleware is an HTTP guard: it requires a valid system-Auth token and puts
-// the Claims in the request context. This is the PEP — the enforcement point
-// that makes "attached services are governed by system Auth (IAM)" real.
+// Middleware is an HTTP guard: it requires a valid system-Auth token (Bearer, or
+// DPoP with a proof) and puts the Claims in the request context. This is the PEP —
+// the enforcement point that makes "attached services are governed by system Auth
+// (IAM)" real. Errors follow RFC 6750 §3.
 func (v *Verifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := bearer(r.Header.Get("Authorization"))
-		if token == "" {
-			http.Error(w, `{"error":"missing bearer token"}`, http.StatusUnauthorized)
+		claims, err := v.VerifyRequest(r)
+		if errors.Is(err, ErrNoToken) {
+			writeAuthError(w, http.StatusUnauthorized, `Bearer`, "missing bearer token")
 			return
 		}
-		claims, err := v.Verify(token)
 		if err != nil {
-			http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+			writeAuthError(w, http.StatusUnauthorized, `Bearer error="invalid_token"`, "invalid token")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, claims)))
@@ -122,22 +312,26 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 }
 
 // RequireScope wraps a handler so it runs only when the verified token (placed
-// by Middleware) carries the given scope; otherwise it 403s. Chain it after
-// Middleware: v.Middleware(auth.RequireScope("core:admin", handler)).
+// by Middleware) carries the given scope or permission; otherwise it 403s. Chain it
+// after Middleware: v.Middleware(auth.RequireScope("core:admin", handler)).
 func RequireScope(scope string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, ok := FromContext(r.Context())
 		if !ok || !claims.HasScope(scope) {
-			http.Error(w, `{"error":"insufficient scope"}`, http.StatusForbidden)
+			writeAuthError(w, http.StatusForbidden, `Bearer error="insufficient_scope", scope="`+scope+`"`, "insufficient scope")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func bearer(header string) string {
-	if len(header) > 7 && strings.EqualFold(header[:7], "bearer ") {
-		return strings.TrimSpace(header[7:])
-	}
-	return ""
+func writeAuthError(w http.ResponseWriter, status int, challenge, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", challenge)
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":"` + msg + `"}` + "\n"))
 }
+
+// Ready reports whether the verifier holds at least one of Auth's keys. Wire it into
+// readiness probes: until it is true every token is refused.
+func (v *Verifier) Ready() bool { return v.jwks.ready() }
