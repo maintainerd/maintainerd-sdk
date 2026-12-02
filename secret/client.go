@@ -7,7 +7,10 @@ import (
 
 	"google.golang.org/grpc"
 
-	secretv1 "github.com/maintainerd/secret/gen/maintainerd/secret/v1"
+	// Copied from maintainerd-secret/gen/maintainerd/secret/v1 so the SDK has no
+	// dependency on the secret server module (ECO-023); recopy when its proto changes.
+	// A binary must not link both copies (duplicate proto registration).
+	secretv1 "github.com/maintainerd/sdk/secret/internal/secretv1"
 )
 
 // Client talks to a maintainerd-secret store.
