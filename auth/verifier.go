@@ -127,6 +127,11 @@ func (v *Verifier) VerifyRequest(r *http.Request) (*Claims, error) {
 
 func (v *Verifier) verifyAccessToken(token string) (*Claims, error) {
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) {
+		// RFC 9068 §4: Auth types every access token at+jwt; ID, refresh and logout
+		// tokens are signed with the same key but typed JWT.
+		if typ, _ := t.Header["typ"].(string); !strings.EqualFold(typ, "at+jwt") && !strings.EqualFold(typ, "application/at+jwt") {
+			return nil, ErrNotAccessToken
+		}
 		kid, _ := t.Header["kid"].(string)
 		return v.jwks.key(context.Background(), kid)
 	},
@@ -144,8 +149,7 @@ func (v *Verifier) verifyAccessToken(token string) (*Claims, error) {
 	if !ok || !parsed.Valid {
 		return nil, errors.New("auth: invalid token")
 	}
-	// Auth signs ID, refresh and logout tokens with the same key, iss and (often) aud;
-	// only token_type tells them apart. Same rule as Auth's IsAccessTokenType.
+	// Defence in depth on top of typ: the same rule as Auth's IsAccessTokenType.
 	if tt, _ := mc["token_type"].(string); tt != "access_token" && tt != "DPoP" {
 		return nil, ErrNotAccessToken
 	}
