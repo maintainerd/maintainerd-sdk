@@ -2,9 +2,7 @@ package sdk
 
 import (
 	"context"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
+	"fmt"
 )
 
 // Credentials supplies the caller's identity token for every request — the
@@ -28,15 +26,23 @@ type Anonymous struct{}
 
 func (Anonymous) Token(context.Context) (string, error) { return "", nil }
 
-// unaryCredsInterceptor attaches the credential token as gRPC "authorization"
-// metadata on every unary call. Registered by New when Credentials is set.
-func unaryCredsInterceptor(creds Credentials) grpc.UnaryClientInterceptor {
-	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		if creds != nil {
-			if tok, err := creds.Token(ctx); err == nil && tok != "" {
-				ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok)
-			}
-		}
-		return invoker(ctx, method, req, reply, cc, opts...)
-	}
+// perRPCCredentials attaches the credential token as gRPC "authorization" metadata
+// on every call. A minting error fails the RPC with that error instead of silently
+// sending an anonymous request.
+type perRPCCredentials struct {
+	creds      Credentials
+	requireTLS bool
 }
+
+func (p perRPCCredentials) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+	tok, err := p.creds.Token(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sdk: credentials: %w", err)
+	}
+	if tok == "" {
+		return nil, nil
+	}
+	return map[string]string{"authorization": "Bearer " + tok}, nil
+}
+
+func (p perRPCCredentials) RequireTransportSecurity() bool { return p.requireTLS }
