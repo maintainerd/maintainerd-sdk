@@ -79,6 +79,8 @@ type Guard struct {
 	Resource ResourceResolver
 	// Service names the service in banners and logs, e.g. "secret".
 	Service string
+	// ServiceMRN names this concrete service instance for logs/audit correlation.
+	ServiceMRN string
 	// Reason is the human-readable cause for ModeDevOpen / ModeUnavailable.
 	Reason string
 	// DevOpenWarnings are extra service-specific lines appended to the dev-open
@@ -315,7 +317,9 @@ func NewContext(ctx context.Context, p *Principal) context.Context {
 func (g Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		surface := SurfaceFromRequest(r)
-		principal, denial := g.Check(r.Context(), Bearer(r.Header.Get("Authorization")), surface)
+		// The request rides along so SDKVerify can check a DPoP proof against it.
+		ctx := context.WithValue(r.Context(), httpRequestKey{}, r)
+		principal, denial := g.Check(ctx, httpCredential(r.Header.Get("Authorization")), surface)
 		if denial != nil {
 			g.writeError(w, denial)
 			return
@@ -411,6 +415,21 @@ func writeJSONError(w http.ResponseWriter, statusCode int, code, message string)
 func Bearer(header string) string {
 	if len(header) > 7 && strings.EqualFold(header[:7], "bearer ") {
 		return strings.TrimSpace(header[7:])
+	}
+	return ""
+}
+
+type httpRequestKey struct{}
+
+// httpCredential is Bearer that also accepts the RFC 9449 "DPoP <token>" scheme.
+// Only the HTTP path takes it: a DPoP proof binds htm/htu, which gRPC has no
+// equivalent for, so a DPoP-bound token over gRPC is refused by the verifier.
+func httpCredential(header string) string {
+	if t := Bearer(header); t != "" {
+		return t
+	}
+	if len(header) > 5 && strings.EqualFold(header[:5], "dpop ") {
+		return strings.TrimSpace(header[5:])
 	}
 	return ""
 }
