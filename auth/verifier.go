@@ -51,12 +51,22 @@ var (
 	ErrDPoPBound = errors.New("auth: DPoP-bound token requires the DPoP scheme and a valid proof")
 )
 
+// ReplayCache is a DPoP proof replay guard shared between replicas (for example
+// Redis SET NX with an expiry). Store must atomically record id until exp and
+// report whether it was new; an error refuses the proof.
+type ReplayCache interface {
+	Store(ctx context.Context, id string, exp time.Time) (fresh bool, err error)
+}
+
 // Verifier validates Auth access tokens against Auth's JWKS. Keys are cached and
 // refetched on rotation (see jwksCache).
 type Verifier struct {
 	// Leeway is the clock skew tolerated on exp/nbf/iat; NewVerifier sets
 	// DefaultLeeway. Change it before the verifier is shared between goroutines.
 	Leeway time.Duration
+	// ReplayCache, when set, records DPoP proofs instead of the per-process map, so
+	// replicas share one replay guard. Set it before the verifier is shared.
+	ReplayCache ReplayCache
 
 	jwks     *jwksCache
 	issuer   string
@@ -217,13 +227,22 @@ func (v *Verifier) checkDPoPProof(r *http.Request, token string, claims jwt.MapC
 	case ath != base64.RawURLEncoding.EncodeToString(sum[:]):
 		return fmt.Errorf("%w: proof ath does not match the token", ErrDPoPBound)
 	}
-	return v.markProofUsed(jkt + ":" + jti)
+	return v.markProofUsed(r.Context(), jkt+":"+jti)
 }
 
-// markProofUsed rejects a proof seen before inside its freshness window.
-// shortcut: in-memory per process, so replicas do not share it; use a shared store
-// (as Auth does) if a replayed proof across replicas matters.
-func (v *Verifier) markProofUsed(id string) error {
+// markProofUsed rejects a proof seen before inside its freshness window, in
+// ReplayCache when set, else in a per-process map.
+func (v *Verifier) markProofUsed(ctx context.Context, id string) error {
+	if v.ReplayCache != nil {
+		fresh, err := v.ReplayCache.Store(ctx, id, time.Now().Add(dpopProofMaxAge+dpopProofSkew))
+		if err != nil {
+			return fmt.Errorf("%w: replay cache: %v", ErrDPoPBound, err)
+		}
+		if !fresh {
+			return fmt.Errorf("%w: proof replayed", ErrDPoPBound)
+		}
+		return nil
+	}
 	v.proofsMu.Lock()
 	defer v.proofsMu.Unlock()
 	now := time.Now()
