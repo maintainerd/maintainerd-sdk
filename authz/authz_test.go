@@ -321,6 +321,39 @@ func TestPrincipalFromClaimsReadsBothClaimShapes(t *testing.T) {
 	}
 }
 
+func TestPrincipalFromClaimsForServiceReadsOnlyMatchingServiceBucket(t *testing.T) {
+	c := &auth.Claims{
+		Subject: "user-1",
+		Tenant:  "acme",
+		Raw: jwt.MapClaims{
+			ClaimPermissionsByService: map[string]any{
+				"core": []any{
+					"users:read:all",
+				},
+				"secret": []any{
+					permGetSecret,
+					"",
+				},
+			},
+			ClaimSubjectType: "user",
+		},
+	}
+	p := PrincipalFromClaimsForService(c, "secret")
+
+	if p.HasScope("users:read:all") {
+		t.Fatalf("core-only permission leaked into secret principal: %v", p.Scopes)
+	}
+	if !p.HasScope(permGetSecret) {
+		t.Fatalf("secret permission bucket was not read: %v", p.Scopes)
+	}
+	if p.ResourceService != "secret" {
+		t.Fatalf("ResourceService = %q, want secret", p.ResourceService)
+	}
+	if p.Allows("users:read:all", "mrn:core:acme:billing:user/alice") {
+		t.Fatalf("same-named unscoped action must not cross the configured service boundary")
+	}
+}
+
 // TestActorKindClassification pins the whole classification table, because the answer
 // now decides TWO things — which actor-constrained surfaces a caller reaches, and what
 // an incident review reads in the audit trail's actor_kind column — and a quiet drift

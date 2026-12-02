@@ -173,11 +173,15 @@ type Principal struct {
 	// Kind is ActorKindUser or ActorKindService, recorded on the audit row so an
 	// incident review can tell a human reading a resource from a workload reading it.
 	Kind string
-	// Tenant is the tenant slug the token asserts, when it asserts one. It is used
+	// Tenant is the tenant the token asserts (Auth mints it as tenant_id, a UUID). It is used
 	// only as the DEFAULT tenant for a request that does not name one; it is never a
 	// substitute for the grant check, because a token's own tenant claim says who the
 	// caller is, not what it may read.
 	Tenant string
+	// ResourceService is the service whose resource API accepted this token. When
+	// set, Allows refuses MRNs owned by any other service, which keeps same-named
+	// actions from crossing a service boundary.
+	ResourceService string
 	// Scopes is the raw claim list exactly as minted, preserved so scope-only checks
 	// (HasScope) and audit logging see what the token actually said.
 	Scopes []string
@@ -218,6 +222,9 @@ func (p *Principal) Allows(action, resourceMRN string) bool {
 		// A resource the service itself could not render as a valid MRN is a bug, and
 		// the fail-closed answer is the correct one: better a denied read than an
 		// allowed one against an identifier nobody can reason about.
+		return false
+	}
+	if p.ResourceService != "" && target.Service != p.ResourceService {
 		return false
 	}
 	for _, g := range p.Grants {

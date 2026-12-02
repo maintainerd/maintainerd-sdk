@@ -10,9 +10,11 @@
 // clients but not AWS's internal control plane.
 //
 //	client, _ := sdk.New(ctx, sdk.Config{
-//	    SecretAddr:  "localhost:9092",
-//	    AuthJWKSURL: "https://auth.local/.well-known/jwks.json",
-//	    Credentials: sdk.StaticToken(serviceToken),
+//	    SecretAddr:   "localhost:9092",
+//	    AuthJWKSURL:  "https://identity-api.auth.local/.well-known/jwks.json",
+//	    AuthIssuer:   "https://identity-api.auth.local",
+//	    AuthAudience: "orders-api",
+//	    Credentials:  sdk.StaticToken(serviceToken),
 //	})
 //	val, _ := client.Secret.Get(ctx, "db/password")
 package sdk
@@ -32,8 +34,8 @@ import (
 type Config struct {
 	SecretAddr   string // maintainerd-secret SecretService (e.g. "localhost:9092")
 	AuthJWKSURL  string // system-Auth JWKS URL for token verification
-	AuthIssuer   string // optional issuer check
-	AuthAudience string // optional audience check
+	AuthIssuer   string // required with AuthJWKSURL: auth's issuer (APP_PUBLIC_HOSTNAME)
+	AuthAudience string // required with AuthJWKSURL: this API's audience
 
 	// Credentials attaches the caller's identity token to every request.
 	// Defaults to Anonymous.

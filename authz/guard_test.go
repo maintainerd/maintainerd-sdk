@@ -134,6 +134,24 @@ func TestBaselinePermissionIsEnforcedPerMethod(t *testing.T) {
 	}
 }
 
+// TestHTTPGuardAcceptsTheDPoPScheme (ECO-033): "Authorization: DPoP <token>" reaches
+// the verifier with the request attached, so SDKVerify can check the proof against it.
+func TestHTTPGuardAcceptsTheDPoPScheme(t *testing.T) {
+	p := blanket(Grant{Action: permReadMetadata})
+	g := enforced(p)
+	g.Verify = func(ctx context.Context, token string) (*Principal, error) {
+		if _, ok := ctx.Value(httpRequestKey{}).(*http.Request); !ok || token != "good" {
+			return nil, errors.New("no request in context, or wrong token")
+		}
+		return p, nil
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+	r.Header.Set("Authorization", "DPoP good")
+	if w := serve(g, r); w.Code != http.StatusTeapot {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusTeapot)
+	}
+}
+
 // TestGuardPopulatesBlanketActionsOnTheVerifiedPrincipal, so a handler's Allows call
 // honours the service's admin action without every VerifyFunc having to know it.
 func TestGuardPopulatesBlanketActionsOnTheVerifiedPrincipal(t *testing.T) {
