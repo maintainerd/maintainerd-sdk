@@ -28,16 +28,22 @@ Two distinct concerns, kept separate:
 
 ```go
 client, _ := sdk.New(ctx, sdk.Config{
-    SecretAddr:   "localhost:9092",             // maintainerd-secret (a product service)
+    SecretAddr:   "secret.example:9092",        // maintainerd-secret (a product service)
     AuthJWKSURL:  "https://identity-api.auth.local/.well-known/jwks.json",
     AuthIssuer:   "https://identity-api.auth.local", // auth's APP_PUBLIC_HOSTNAME (discovery "issuer")
     AuthAudience: "orders-api",                      // this API's identifier
     Credentials:  sdk.StaticToken(serviceToken), // attached to every call
+    // TLS: &tls.Config{...},  // nil = TLS with the system roots
+    // Insecure: true,         // plaintext, local development only
 })
 defer client.Close()
 
 val, _ := client.Secret.Get(ctx, "db/password")
 ```
+
+gRPC connections use TLS unless `Insecure: true` is set, and gRPC refuses to send
+`Credentials` over a plaintext channel otherwise. A credential that fails to mint
+fails the call with its own error; no anonymous request is sent.
 
 ### Identity — verifying and authenticating
 

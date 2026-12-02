@@ -10,7 +10,7 @@
 // clients but not AWS's internal control plane.
 //
 //	client, _ := sdk.New(ctx, sdk.Config{
-//	    SecretAddr:   "localhost:9092",
+//	    SecretAddr:   "secret.example:9092", // TLS with system roots by default
 //	    AuthJWKSURL:  "https://identity-api.auth.local/.well-known/jwks.json",
 //	    AuthIssuer:   "https://identity-api.auth.local",
 //	    AuthAudience: "orders-api",
@@ -21,8 +21,10 @@ package sdk
 
 import (
 	"context"
+	"crypto/tls"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/maintainerd/sdk/auth"
@@ -41,8 +43,14 @@ type Config struct {
 	// Defaults to Anonymous.
 	Credentials Credentials
 
-	// DialOptions are appended to the defaults — set these for TLS/mTLS in
-	// production (the defaults are insecure for local/dev).
+	// TLS configures the transport (mTLS client certs, a private CA). Nil means TLS
+	// with the system roots: bearer tokens must never cross the wire in clear text.
+	TLS *tls.Config
+	// Insecure dials in plaintext and lets Credentials send tokens over it. Local
+	// development only; it must be set explicitly.
+	Insecure bool
+
+	// DialOptions are appended to the defaults.
 	DialOptions []grpc.DialOption
 }
 
@@ -61,9 +69,15 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Credentials == nil {
 		cfg.Credentials = Anonymous{}
 	}
+	transport := credentials.NewTLS(cfg.TLS)
+	if cfg.Insecure {
+		transport = insecure.NewCredentials()
+	}
 	base := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithChainUnaryInterceptor(unaryCredsInterceptor(cfg.Credentials)),
+		grpc.WithTransportCredentials(transport),
+		// PerRPCCredentials (not an interceptor) so gRPC itself refuses to send the
+		// token over a plaintext channel unless Insecure was chosen.
+		grpc.WithPerRPCCredentials(perRPCCredentials{creds: cfg.Credentials, requireTLS: !cfg.Insecure}),
 	}
 	base = append(base, cfg.DialOptions...)
 
