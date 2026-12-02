@@ -2,6 +2,7 @@ package authz
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -71,6 +72,10 @@ func Resolve(ctx context.Context, cfg Config, permissions Map) (Guard, error) {
 	audience := strings.TrimSpace(cfg.Audience)
 
 	if jwks != "" && issuer != "" && audience != "" {
+		// Whoever answers a plaintext JWKS fetch chooses the keys this service trusts.
+		if !cfg.Development && !strings.HasPrefix(strings.ToLower(jwks), "https://") {
+			return Guard{}, fmt.Errorf("authz: %s must use https outside development, got %q", EnvJWKSURL, jwks)
+		}
 		v, err := auth.NewVerifier(ctx, jwks, issuer, audience)
 		if err != nil {
 			return Guard{}, err
