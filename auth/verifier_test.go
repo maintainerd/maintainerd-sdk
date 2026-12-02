@@ -145,8 +145,11 @@ func TestVerifyMapsMintedClaims(t *testing.T) {
 	if c.Tenant != "6f1c2a8e-0000-4000-8000-000000000001" {
 		t.Errorf("Tenant = %q, want the tenant_id claim", c.Tenant)
 	}
-	if !c.HasScope("orders:write") {
-		t.Error("HasScope(orders:write) = false for a role-granted permission")
+	if !c.HasPermission("orders:write") {
+		t.Error("HasPermission(orders:write) = false for a role-granted permission")
+	}
+	if c.HasScope("orders:write") || c.HasPermission("openid") {
+		t.Error("scope and permissions must not be mixed (ECO-019)")
 	}
 }
 
@@ -202,7 +205,7 @@ func TestMiddleware(t *testing.T) {
 	bound := mint(t, jwt.SigningMethodRS256, with(accessClaims(), "token_type", "DPoP", "cnf", map[string]any{"jkt": jkt(client)}))
 	const url = "http://api.example/orders"
 
-	h := v.Middleware(RequireScope("orders:write", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})))
+	h := v.Middleware(RequirePermission("orders:write", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})))
 	cases := []struct {
 		name, authz, proof string
 		status             int
@@ -216,7 +219,8 @@ func TestMiddleware(t *testing.T) {
 		{"bound token, DPoP, proof for another key", "DPoP " + bound, dpopProof(t, other, "GET", url, bound), 401, `Bearer error="invalid_token"`},
 		{"bound token, DPoP, proof for another URL", "DPoP " + bound, dpopProof(t, client, "GET", "http://api.example/admin", bound), 401, `Bearer error="invalid_token"`},
 		{"bound token, DPoP, no proof", "DPoP " + bound, "", 401, `Bearer error="invalid_token"`},
-		{"missing scope", "Bearer " + mint(t, jwt.SigningMethodRS256, with(accessClaims(), "permissions", nil)), "", 403, `Bearer error="insufficient_scope", scope="orders:write"`},
+		{"missing permission", "Bearer " + mint(t, jwt.SigningMethodRS256, with(accessClaims(), "permissions", nil)), "", 403, `Bearer error="insufficient_scope", scope="orders:write"`},
+		{"permission only in scope (ECO-019)", "Bearer " + mint(t, jwt.SigningMethodRS256, with(accessClaims(), "permissions", nil, "scope", "openid orders:write")), "", 403, `Bearer error="insufficient_scope", scope="orders:write"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

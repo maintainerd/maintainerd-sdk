@@ -10,10 +10,9 @@ import (
 
 // Claim keys maintainerd-auth mints beyond the registered JWT set.
 const (
-	// ClaimPermissions is the array form of a token's entitlements. Auth mints it
-	// alongside — not instead of — the space-separated "scope" string, depending on
-	// how the grant was issued, so a PEP that reads only one of the two silently
-	// authorizes half the tokens in the fleet.
+	// ClaimPermissions is the array of a token's entitlements, resolved by Auth from
+	// roles and client permissions for the requested API audience. It is the only
+	// claim that grants; "scope" is client delegation, not entitlement.
 	ClaimPermissions = "permissions"
 	// ClaimPermissionsByService is the service-keyed form of the same entitlements.
 	// A resource server MUST read only the bucket matching its configured service
@@ -82,11 +81,10 @@ func SDKVerifyForService(v *auth.Verifier, service string) VerifyFunc {
 	}
 }
 
-// PrincipalFromClaims reduces verified JWT claims to a Principal, reading grants from
-// BOTH claim shapes maintainerd-auth can mint: the space-separated "scope" string
-// (already split into Claims.Scopes by the verifier) and the "permissions" array.
-// Reading only one of the two is a silent half-outage — every token minted in the
-// other shape authorizes nothing.
+// PrincipalFromClaims reduces verified JWT claims to a Principal. Grants come from
+// the "permissions" array only: Auth resolves it from the subject's roles and the
+// client's own permissions for the token's API audience. The "scope" string is kept
+// in Scopes for HasScope and audit, but grants nothing (ECO-019).
 //
 // It is exported so a service verifying tokens another way (introspection, a cached
 // policy bundle, a test double) produces an identical Principal instead of
@@ -105,10 +103,13 @@ func PrincipalFromClaimsForService(c *auth.Claims, service string) *Principal {
 	}
 	p := &Principal{Subject: c.Subject, Tenant: c.Tenant, ResourceService: strings.TrimSpace(service)}
 
-	p.Scopes = append(p.Scopes, c.Scopes...)
-	appendClaimStrings(&p.Scopes, c.Raw[ClaimPermissions])
-	appendServiceClaimStrings(&p.Scopes, c.Raw[ClaimPermissionsByService], service)
-	p.Grants = ParseGrants(p.Scopes)
+	var perms []string
+	appendClaimStrings(&perms, c.Raw[ClaimPermissions])
+	appendServiceClaimStrings(&perms, c.Raw[ClaimPermissionsByService], service)
+	p.Scopes = append(append(p.Scopes, c.Scopes...), perms...)
+	// Only permissions grant (ECO-019): "scope" is what the client may ask for, an
+	// operator-edited allow-list, so a scope string must never authorize by itself.
+	p.Grants = ParseGrants(perms)
 	p.Kind = ActorKindFromClaims(c.Raw)
 
 	if p.Tenant == "" {
