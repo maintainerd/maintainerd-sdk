@@ -12,9 +12,11 @@ import (
 // Auth. They are named in Resolve's failure reason so an operator who has set two of
 // the three is told which one is missing.
 const (
-	EnvJWKSURL  = "AUTH_JWKS_URL"
-	EnvIssuer   = "AUTH_ISSUER"
-	EnvAudience = "AUTH_AUDIENCE"
+	EnvJWKSURL     = "AUTH_JWKS_URL"
+	EnvIssuer      = "AUTH_ISSUER"
+	EnvAudience    = "AUTH_AUDIENCE"
+	EnvServiceName = "AUTH_SERVICE_NAME"
+	EnvServiceMRN  = "AUTH_SERVICE_MRN"
 )
 
 // Config is the auth wiring a service resolves from its environment at boot.
@@ -30,6 +32,10 @@ type Config struct {
 	Development bool
 	// Service names the service in banners and logs, e.g. "secret".
 	Service string
+	// ServiceMRN is the concrete identity of this service instance. It disambiguates
+	// two deployments of the same service name when logs, audits, or service-scoped
+	// permission claim buckets need an instance identity.
+	ServiceMRN string
 	// DevOpenWarnings are extra service-specific consequences appended to the dev-open
 	// banner (see Guard.DevOpenWarnings).
 	DevOpenWarnings []string
@@ -56,6 +62,7 @@ func Resolve(ctx context.Context, cfg Config, permissions Map) (Guard, error) {
 	g := Guard{
 		Permissions:     permissions,
 		Service:         cfg.Service,
+		ServiceMRN:      cfg.ServiceMRN,
 		DevOpenWarnings: cfg.DevOpenWarnings,
 	}
 
@@ -69,7 +76,7 @@ func Resolve(ctx context.Context, cfg Config, permissions Map) (Guard, error) {
 			return Guard{}, err
 		}
 		g.Mode = ModeEnforced
-		g.Verify = SDKVerify(v)
+		g.Verify = SDKVerifyForService(v, cfg.Service)
 		return g, nil
 	}
 
@@ -123,6 +130,7 @@ func (g Guard) LogBanner() {
 	case ModeEnforced:
 		log.Info("authorization: ENFORCED",
 			"service", service,
+			"service_mrn", g.ServiceMRN,
 			"mode", g.Mode.String(),
 			"permissions", strings.Join(g.DeclaredPermissions(), " "))
 	case ModeDevOpen:

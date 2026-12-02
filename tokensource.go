@@ -131,7 +131,10 @@ func PrivateKeyJWT(cfg PrivateKeyJWTConfig) (Credentials, error) {
 			return "", 0, err
 		}
 		form := url.Values{
-			"grant_type":            {"client_credentials"},
+			"grant_type": {"client_credentials"},
+			// RFC 7523 makes client_id optional, but auth looks the client up by it
+			// before reading the assertion and refuses the request without it.
+			"client_id":             {cfg.ClientID},
 			"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
 			"client_assertion":      {assertion},
 		}
