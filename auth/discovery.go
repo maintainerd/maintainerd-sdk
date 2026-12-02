@@ -48,7 +48,14 @@ func Discover(ctx context.Context, issuer string, httpClient *http.Client) (*Pro
 	}
 	var p Provider
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		if strings.Contains(resp.Header.Get("Content-Type"), "html") {
+			return nil, fmt.Errorf("auth: %s served HTML: this looks like the hosted login app, not the issuer (use auth's APP_PUBLIC_HOSTNAME)", url)
+		}
 		return nil, fmt.Errorf("auth: decode discovery: %w", err)
+	}
+	// OIDC Discovery §4.3: the document must name the issuer it was fetched from.
+	if strings.TrimRight(p.Issuer, "/") != strings.TrimRight(issuer, "/") {
+		return nil, fmt.Errorf("auth: issuer mismatch: configured %s, discovery says %s", issuer, p.Issuer)
 	}
 	return &p, nil
 }
