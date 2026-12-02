@@ -51,7 +51,8 @@ fails the call with its own error; no anonymous request is sent.
   against Auth's public keys. It needs Auth's JWKS URL, issuer and your API's
   audience (all three are required: Auth signs every tenant's and client's tokens
   with one key, so without `aud` any of them would pass), never the Auth codebase.
-  Only access tokens pass (`token_type` `access_token`/`DPoP`; ID, refresh and
+  Only access tokens pass (header `typ: at+jwt` per RFC 9068, and `token_type`
+  `access_token`/`DPoP`; ID, refresh and
   logout tokens are refused); RS256, PS256 and ES256 are accepted; exp/nbf get a
   30s leeway (`Verifier.Leeway`). `Claims.Tenant` is Auth's `tenant_id`.
   `Claims.HasPermission` + `auth.RequirePermission` check the `permissions`

@@ -34,11 +34,11 @@ var testKey = func() *rsa.PrivateKey {
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// jwksServer publishes testKey the way Auth does: labelled "alg":"RS256" whatever
-// the tenant signs with. down makes it answer 503 (auth not up yet).
+// jwksServer publishes testKey the way Auth does: no "alg", since a tenant may sign
+// RS256 or PS256 with it. down makes it answer 503 (auth not up yet).
 func jwksServer(t *testing.T, down *atomic.Bool) string {
 	t.Helper()
-	body := `{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"k1","n":"` +
+	body := `{"keys":[{"kty":"RSA","use":"sig","kid":"k1","n":"` +
 		b64(testKey.N.Bytes()) + `","e":"` + b64(big.NewInt(int64(testKey.E)).Bytes()) + `"}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if down != nil && down.Load() {
@@ -71,10 +71,17 @@ func accessClaims() jwt.MapClaims {
 	}
 }
 
+// mint signs an access token the way Auth does (typ at+jwt); mintTyp sets another typ.
 func mint(t *testing.T, m jwt.SigningMethod, c jwt.MapClaims) string {
+	t.Helper()
+	return mintTyp(t, m, c, "at+jwt")
+}
+
+func mintTyp(t *testing.T, m jwt.SigningMethod, c jwt.MapClaims, typ string) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(m, c)
 	tok.Header["kid"] = "k1"
+	tok.Header["typ"] = typ
 	s, err := tok.SignedString(testKey)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +120,7 @@ func TestVerify(t *testing.T) {
 		ok     bool
 	}{
 		{"access token", jwt.SigningMethodRS256, accessClaims(), true},
-		{"PS256 token, JWK labelled RS256 (TOK-011)", jwt.SigningMethodPS256, accessClaims(), true},
+		{"PS256 token, JWK without alg (TOK-011)", jwt.SigningMethodPS256, accessClaims(), true},
 		{"other audience (ECO-003)", jwt.SigningMethodRS256, with(accessClaims(), "aud", "billing-api"), false},
 		{"other issuer (ECO-003)", jwt.SigningMethodRS256, with(accessClaims(), "iss", "https://evil"), false},
 		{"no exp (ECO-003)", jwt.SigningMethodRS256, with(accessClaims(), "exp", nil), false},
@@ -131,6 +138,15 @@ func TestVerify(t *testing.T) {
 			_, err := v.Verify(mint(t, tc.method, tc.claims))
 			if (err == nil) != tc.ok {
 				t.Fatalf("Verify err = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+	// ECO-009: RFC 9068 explicit typing. An ID token carries Auth's access-token
+	// token_type only if forged that way, but its header still says JWT.
+	for typ, ok := range map[string]bool{"at+jwt": true, "application/at+JWT": true, "JWT": false, "": false} {
+		t.Run("typ "+typ, func(t *testing.T) {
+			if _, err := v.Verify(mintTyp(t, jwt.SigningMethodRS256, accessClaims(), typ)); (err == nil) != ok {
+				t.Fatalf("Verify(typ %q) err = %v, want ok=%v", typ, err, ok)
 			}
 		})
 	}
