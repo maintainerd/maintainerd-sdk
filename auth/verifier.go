@@ -378,6 +378,7 @@ func writeAuthError(w http.ResponseWriter, status int, challenge, msg string) {
 	_, _ = w.Write([]byte(`{"error":"` + msg + `"}` + "\n"))
 }
 
-// Ready reports whether the verifier holds at least one of Auth's keys. Wire it into
-// readiness probes: until it is true every token is refused.
+// Ready reports whether the verifier holds at least one of Auth's keys, fetching them
+// (at most every 10s) while it holds none. Wire it into readiness probes: until it is
+// true every token is refused.
 func (v *Verifier) Ready() bool { return v.jwks.ready() }

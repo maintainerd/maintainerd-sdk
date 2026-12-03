@@ -56,9 +56,14 @@ func (c *jwksCache) key(ctx context.Context, kid string) (crypto.PublicKey, erro
 	return k, nil
 }
 
+// ready reports whether keys are loaded, fetching (throttled) when none are: a
+// readiness probe must not wait for a token that an unready replica never receives.
 func (c *jwksCache) ready() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.keys) == 0 && time.Since(c.attempted) >= jwksMinRefetch {
+		_ = c.refreshLocked(context.Background()) // bounded by the client's 5s timeout
+	}
 	return len(c.keys) > 0
 }
 
