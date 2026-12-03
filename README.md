@@ -75,6 +75,9 @@ fails the call with its own error; no anonymous request is sent.
   - `ClientCredentials` — OAuth2 client_credentials (a secret-holding client)
   - `PrivateKeyJWT` — RFC 7523 client assertion (the client keeps the private
     key; Auth holds only the public JWKS)
+  - Both cache the token and replace it `RefreshSkew` before expiry (default 30s).
+    Token errors quote only Auth's OAuth error or the HTTP status, never the
+    assertion, secret or response body.
 - **`auth.Discover`** resolves Auth's endpoints from its issuer (no hardcoding).
 
 ```go

@@ -8,7 +8,9 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -51,5 +53,46 @@ func TestPrivateKeyJWTSendsClientID(t *testing.T) {
 	}
 	if tok, err := creds.Token(context.Background()); err != nil || tok != "at" {
 		t.Fatalf("Token() = %q, %v", tok, err)
+	}
+}
+
+// ECO-031: a caller that needs one token to outlive a long batch widens the skew.
+// A 300s token with a 299s skew is stale after 1s, so a second Token() re-mints.
+func TestRefreshSkewIsConfigurable(t *testing.T) {
+	mints := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mints++
+		_, _ = w.Write([]byte(`{"access_token":"at","expires_in":300}`))
+	}))
+	defer srv.Close()
+
+	creds, err := ClientCredentials(ClientCredentialsConfig{TokenEndpoint: srv.URL, ClientID: "c", ClientSecret: "s", RefreshSkew: 299 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := creds.(*cachedTokenSource)
+	if _, err := src.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Until(src.exp); d > 2*time.Second {
+		t.Fatalf("cached for %v, want about 1s (300s token, 299s skew)", d)
+	}
+}
+
+// ECO-031: an edge 502 with an HTML body must say so, not "decode token response".
+func TestTokenErrorNamesStatusForNonJSONBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("<html>bad gateway</html>"))
+	}))
+	defer srv.Close()
+
+	creds, _ := ClientCredentials(ClientCredentialsConfig{TokenEndpoint: srv.URL, ClientID: "c", ClientSecret: "s"})
+	_, err := creds.Token(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "status 502") {
+		t.Fatalf("err = %v, want it to name status 502", err)
+	}
+	if strings.Contains(err.Error(), "html") {
+		t.Fatalf("err quotes the response body: %v", err)
 	}
 }
