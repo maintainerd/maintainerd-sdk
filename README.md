@@ -240,3 +240,26 @@ one call — `authz.SDKVerify(v)`.
 The service clients wrap each service's generated stubs, consumed via local
 module replaces (see `go.mod`) while the suite develops side by side. A Go
 workspace / published modules replace this for release.
+
+## Contract test
+
+`contract_test.go` runs the SDK against a real maintainerd-auth: discovery, a
+`client_credentials` mint for an API audience, `Verifier` (issuer, audience,
+`ExpectedTenant`, plus wrong-audience and wrong-tenant refusals), introspection,
+revocation, and optionally `PrivateKeyJWT`. It skips unless
+`MAINTAINERD_CONTRACT_ISSUER` is set.
+
+In the console of a running auth, create an API, an `m2m` client linked to it, and
+note the tenant's UUID. Then:
+
+```sh
+MAINTAINERD_CONTRACT_ISSUER=https://identity-api.auth.localhost \
+MAINTAINERD_CONTRACT_CLIENT_ID=… MAINTAINERD_CONTRACT_CLIENT_SECRET=… \
+MAINTAINERD_CONTRACT_AUDIENCE=urn:maintainerd:api:… \
+MAINTAINERD_CONTRACT_TENANT_ID=… \
+SSL_CERT_FILE=/path/to/local-ca.pem \
+go test -run Contract -v .
+```
+
+Add `MAINTAINERD_CONTRACT_PKJWT_CLIENT_ID` and `MAINTAINERD_CONTRACT_PKJWT_KEY_FILE`
+(the client's RSA private key PEM) to cover `private_key_jwt`.
