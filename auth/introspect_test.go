@@ -13,7 +13,7 @@ func TestIntrospectActive(t *testing.T) {
 		_ = r.ParseForm()
 		gotToken = r.Form.Get("token")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"active":true,"scope":"core:read core:admin","sub":"u1","tenant":"t1","client_id":"c1"}`))
+		_, _ = w.Write([]byte(`{"active":true,"scope":"core:read core:admin","sub":"u1","tenant_id":"t1","permissions":["orders:read"],"client_id":"c1"}`))
 	}))
 	defer srv.Close()
 
@@ -27,8 +27,12 @@ func TestIntrospectActive(t *testing.T) {
 	if !got.Active {
 		t.Fatal("expected active token")
 	}
+	// ECO-008: auth's introspection answers tenant_id and permissions (TOK-007).
 	if got.Subject != "u1" || got.Tenant != "t1" {
 		t.Fatalf("subject/tenant = %q/%q", got.Subject, got.Tenant)
+	}
+	if len(got.Permissions) != 1 || got.Permissions[0] != "orders:read" {
+		t.Fatalf("permissions = %v", got.Permissions)
 	}
 	if s := got.Scopes(); len(s) != 2 || s[0] != "core:read" || s[1] != "core:admin" {
 		t.Fatalf("scopes = %v", s)

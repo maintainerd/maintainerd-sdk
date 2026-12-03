@@ -17,17 +17,19 @@ import (
 // revocation in real time — reach for it on high-value operations or for opaque
 // tokens.
 type Introspection struct {
-	Active    bool           `json:"active"`
-	Scope     string         `json:"scope"`
-	ClientID  string         `json:"client_id"`
-	Username  string         `json:"username"`
-	TokenType string         `json:"token_type"`
-	Subject   string         `json:"sub"`
-	Issuer    string         `json:"iss"`
-	Expiry    int64          `json:"exp"`
-	IssuedAt  int64          `json:"iat"`
-	Tenant    string         `json:"tenant"`
-	Raw       map[string]any `json:"-"` // every claim the endpoint returned
+	Active    bool   `json:"active"`
+	Scope     string `json:"scope"`
+	ClientID  string `json:"client_id"`
+	Username  string `json:"username"`
+	TokenType string `json:"token_type"`
+	Subject   string `json:"sub"`
+	Issuer    string `json:"iss"`
+	Expiry    int64  `json:"exp"`
+	IssuedAt  int64  `json:"iat"`
+	Tenant    string `json:"tenant_id"` // the tenant UUID
+	// Permissions is the token's API permissions (present for an API audience).
+	Permissions []string       `json:"permissions"`
+	Raw         map[string]any `json:"-"` // every claim the endpoint returned
 }
 
 // Scopes returns the space-delimited scope claim split into a slice.
