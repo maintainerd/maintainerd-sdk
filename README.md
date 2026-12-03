@@ -59,6 +59,11 @@ fails the call with its own error; no anonymous request is sent.
   array (what the caller holds); `Claims.HasScope` + `auth.RequireScope` check
   only the `scope` claim (what the client may ask for). `sdk/authz` grants from
   `permissions` only; a scope string never authorizes.
+- **Tenant pinning** (recommended for resource servers): every tenant's tokens
+  share Auth's issuer and signing keys, so a resource server that serves one
+  tenant should set `Verifier.ExpectedTenant` to that tenant's UUID. A token whose
+  `tenant_id` is missing or different is then refused like any invalid token
+  (401). Unset, any tenant's token for your audience passes.
 - **DPoP**: a DPoP-bound token (`cnf.jkt`) is refused as `Bearer`; `Middleware`
   accepts `Authorization: DPoP <token>` with a valid `DPoP` proof (RFC 9449).
   Proof replay is tracked per process; set `Verifier.ReplayCache` (e.g. Redis
