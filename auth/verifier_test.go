@@ -170,6 +170,32 @@ func TestVerifyMapsMintedClaims(t *testing.T) {
 	}
 }
 
+// MTN-002: ExpectedTenant pins a resource server to one tenant; unset accepts any.
+func TestVerifyExpectedTenant(t *testing.T) {
+	const tenant = "6f1c2a8e-0000-4000-8000-000000000001"
+	cases := []struct {
+		name, expected string
+		claims         jwt.MapClaims
+		ok             bool
+	}{
+		{"match", tenant, accessClaims(), true},
+		{"mismatch", tenant, with(accessClaims(), "tenant_id", "6f1c2a8e-0000-4000-8000-000000000002"), false},
+		{"missing claim", tenant, with(accessClaims(), "tenant_id", nil), false},
+		{"legacy tenant claim only", tenant, with(accessClaims(), "tenant_id", nil, "tenant", tenant), false},
+		{"unset", "", with(accessClaims(), "tenant_id", "6f1c2a8e-0000-4000-8000-000000000002"), true},
+		{"unset, missing claim", "", with(accessClaims(), "tenant_id", nil), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newTestVerifier(t)
+			v.ExpectedTenant = tc.expected
+			if _, err := v.Verify(mint(t, jwt.SigningMethodRS256, tc.claims)); (err == nil) != tc.ok {
+				t.Fatalf("Verify err = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+}
+
 // ECO-012: a verifier built before auth is up recovers within jwksMinRefetch.
 func TestVerifierRecoversWhenAuthComesUpAfterBoot(t *testing.T) {
 	var down atomic.Bool

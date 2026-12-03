@@ -67,6 +67,10 @@ type Verifier struct {
 	// ReplayCache, when set, records DPoP proofs instead of the per-process map, so
 	// replicas share one replay guard. Set it before the verifier is shared.
 	ReplayCache ReplayCache
+	// ExpectedTenant, when set, refuses tokens whose tenant_id claim is missing or
+	// differs: Auth signs every tenant's tokens with one key and issuer. Set it
+	// before the verifier is shared.
+	ExpectedTenant string
 
 	jwks     *jwksCache
 	issuer   string
@@ -162,6 +166,11 @@ func (v *Verifier) verifyAccessToken(token string) (*Claims, error) {
 	// Defence in depth on top of typ: the same rule as Auth's IsAccessTokenType.
 	if tt, _ := mc["token_type"].(string); tt != "access_token" && tt != "DPoP" {
 		return nil, ErrNotAccessToken
+	}
+	if v.ExpectedTenant != "" {
+		if tid, _ := mc["tenant_id"].(string); tid != v.ExpectedTenant {
+			return nil, errors.New("auth: tenant mismatch")
+		}
 	}
 	c := &Claims{Raw: mc}
 	c.Subject, _ = mc["sub"].(string)
