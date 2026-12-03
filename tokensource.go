@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -36,8 +37,12 @@ type cachedTokenSource struct {
 	mu    sync.Mutex
 	token string
 	exp   time.Time
+	skew  time.Duration // refresh this long before expiry; 0 means DefaultRefreshSkew
 	fetch func(ctx context.Context) (token string, ttl time.Duration, err error)
 }
+
+// DefaultRefreshSkew is how long before expiry a cached token is replaced.
+const DefaultRefreshSkew = 30 * time.Second
 
 func (c *cachedTokenSource) Token(ctx context.Context) (string, error) {
 	c.mu.Lock()
@@ -50,7 +55,10 @@ func (c *cachedTokenSource) Token(ctx context.Context) (string, error) {
 		return "", err
 	}
 	// Refresh a little early so a call never rides an about-to-expire token.
-	skew := 30 * time.Second
+	skew := c.skew
+	if skew <= 0 {
+		skew = DefaultRefreshSkew
+	}
 	if ttl <= skew {
 		skew = ttl / 2
 	}
@@ -67,6 +75,9 @@ type ClientCredentialsConfig struct {
 	Audience      string       // the API the token is minted for (optional)
 	Scopes        []string     // requested scopes (optional)
 	HTTPClient    *http.Client // optional
+	// RefreshSkew replaces the token this long before it expires (default
+	// DefaultRefreshSkew). Widen it when one token must outlive a long batch of calls.
+	RefreshSkew time.Duration
 }
 
 // ClientCredentials returns Credentials that mint a service token via the OAuth2
@@ -80,7 +91,7 @@ func ClientCredentials(cfg ClientCredentialsConfig) (Credentials, error) {
 	if hc == nil {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &cachedTokenSource{fetch: func(ctx context.Context) (string, time.Duration, error) {
+	return &cachedTokenSource{skew: cfg.RefreshSkew, fetch: func(ctx context.Context) (string, time.Duration, error) {
 		form := url.Values{
 			"grant_type":    {"client_credentials"},
 			"client_id":     {cfg.ClientID},
@@ -108,6 +119,8 @@ type PrivateKeyJWTConfig struct {
 	Audience      string       // API the resulting token is minted for (optional)
 	Scopes        []string     // requested scopes (optional)
 	HTTPClient    *http.Client // optional
+	// RefreshSkew: see ClientCredentialsConfig.RefreshSkew.
+	RefreshSkew time.Duration
 }
 
 // PrivateKeyJWT returns Credentials that authenticate via a signed client
@@ -125,7 +138,7 @@ func PrivateKeyJWT(cfg PrivateKeyJWTConfig) (Credentials, error) {
 	if hc == nil {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &cachedTokenSource{fetch: func(ctx context.Context) (string, time.Duration, error) {
+	return &cachedTokenSource{skew: cfg.RefreshSkew, fetch: func(ctx context.Context) (string, time.Duration, error) {
 		assertion, err := signClientAssertion(key, cfg.ClientID, cfg.TokenEndpoint, cfg.KeyID)
 		if err != nil {
 			return "", 0, err
@@ -201,9 +214,12 @@ func postToken(ctx context.Context, hc *http.Client, endpoint string, form url.V
 		return "", 0, fmt.Errorf("sdk: token request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// Errors quote only auth's OAuth error code/description or the status, never the
+	// form, assertion, token or raw body: these errors end up in logs.
 	var tr tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
-		return "", 0, fmt.Errorf("sdk: decode token response: %w", err)
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr)
+	if resp.StatusCode == http.StatusOK && decodeErr != nil {
+		return "", 0, fmt.Errorf("sdk: decode token response: %w", decodeErr)
 	}
 	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
 		msg := tr.Error
