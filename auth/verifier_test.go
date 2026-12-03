@@ -219,6 +219,24 @@ func TestVerifierRecoversWhenAuthComesUpAfterBoot(t *testing.T) {
 	}
 }
 
+// ECO-012: a readiness probe on Ready() must not wait for traffic. A replica that is
+// not ready gets no tokens, so if only Verify loaded keys it would stay unready forever.
+func TestReadyLoadsKeysWhenAuthComesUpAfterBoot(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	v, err := NewVerifier(context.Background(), jwksServer(t, &down), testIssuer, testAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	down.Store(false)
+	v.jwks.mu.Lock()
+	v.jwks.attempted = time.Now().Add(-jwksMinRefetch)
+	v.jwks.mu.Unlock()
+	if !v.Ready() {
+		t.Fatal("Ready() = false after auth came up, with no token verified")
+	}
+}
+
 // dpopProof signs an RFC 9449 proof with key for method+url, bound to token.
 func dpopProof(t *testing.T, key *ecdsa.PrivateKey, method, url, token string) string {
 	t.Helper()
