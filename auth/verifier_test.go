@@ -7,7 +7,9 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -353,5 +355,109 @@ func TestSharedReplayCache(t *testing.T) {
 		if (err == nil) != (i == 0) {
 			t.Fatalf("replica %d: err = %v", i, err)
 		}
+	}
+}
+
+// TST-021 case 5: forgeries and stale tokens are refused.
+func TestVerifyRefusesForgedAndStaleTokens(t *testing.T) {
+	v := newTestVerifier(t)
+	good := mint(t, jwt.SigningMethodRS256, accessClaims())
+	parts := strings.Split(good, ".")
+	h, p, s := parts[0], parts[1], parts[2]
+	forged := b64([]byte(`{"sub":"admin","aud":"` + testAudience + `","iss":"` + testIssuer + `","exp":4102444800,"token_type":"access_token"}`))
+
+	// HS256 keyed with the RSA public key: the classic algorithm confusion.
+	hs := jwt.NewWithClaims(jwt.SigningMethodHS256, accessClaims())
+	hs.Header["kid"], hs.Header["typ"] = "k1", "at+jwt"
+	pubDER, err := x509.MarshalPKIXPublicKey(&testKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsToken, err := hs.SignedString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := b64([]byte(`{"alg":"none","typ":"at+jwt","kid":"k1"}`)) + "." + p + "."
+
+	for name, token := range map[string]string{
+		"payload swapped under a valid signature": h + "." + forged + "." + s,
+		"signature of another token":              h + "." + p + "." + strings.SplitN(mint(t, jwt.SigningMethodRS256, with(accessClaims(), "sub", "other")), ".", 3)[2],
+		"alg none":                                none,
+		"HS256 keyed with the public key":         hsToken,
+		"expired beyond the leeway":               mint(t, jwt.SigningMethodRS256, with(accessClaims(), "exp", time.Now().Add(-2*time.Minute).Unix())),
+		"not a JWT":                               "abc",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := v.Verify(token); err == nil {
+				t.Fatal("Verify accepted it")
+			}
+		})
+	}
+}
+
+// TST-021 case 5: an unknown kid refetches the JWKS (a rotation) and is refused when
+// the key is still not published; a JWKS that cannot be fetched verifies nothing.
+func TestVerifyUnknownKidAndJWKSFailure(t *testing.T) {
+	rotated, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwkOf := func(kid string, k *rsa.PrivateKey) string {
+		return `{"kty":"RSA","use":"sig","kid":"` + kid + `","n":"` + b64(k.N.Bytes()) + `","e":"` + b64(big.NewInt(int64(k.E)).Bytes()) + `"}`
+	}
+	var published atomic.Bool // k2 published yet
+	var fetches, status atomic.Int32
+	status.Store(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		w.WriteHeader(int(status.Load()))
+		keys := jwkOf("k1", testKey)
+		if published.Load() {
+			keys += "," + jwkOf("k2", rotated)
+		}
+		_, _ = w.Write([]byte(`{"keys":[` + keys + `]}`))
+	}))
+	t.Cleanup(srv.Close)
+	v, err := NewVerifier(context.Background(), srv.URL, testIssuer, testAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2 := jwt.NewWithClaims(jwt.SigningMethodRS256, accessClaims())
+	k2.Header["kid"], k2.Header["typ"] = "k2", "at+jwt"
+	token, err := k2.SignedString(rotated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastThrottle := func() {
+		v.jwks.mu.Lock()
+		v.jwks.attempted = time.Now().Add(-jwksMinRefetch)
+		v.jwks.mu.Unlock()
+	}
+
+	pastThrottle()
+	before := fetches.Load()
+	if _, err := v.Verify(token); err == nil {
+		t.Fatal("accepted a kid the JWKS does not publish")
+	}
+	if fetches.Load() != before+1 {
+		t.Fatalf("unknown kid fetched the JWKS %d times, want 1", fetches.Load()-before)
+	}
+	if _, err := v.Verify(token); err == nil || fetches.Load() != before+1 {
+		t.Fatalf("second unknown kid inside the throttle: err=%v fetches=%d, want refused without a fetch", err, fetches.Load()-before)
+	}
+
+	published.Store(true)
+	pastThrottle()
+	if _, err := v.Verify(token); err != nil {
+		t.Fatalf("Verify after the rotated key was published: %v", err)
+	}
+
+	status.Store(http.StatusServiceUnavailable)
+	down, err := NewVerifier(context.Background(), srv.URL, testIssuer, testAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := down.Verify(mint(t, jwt.SigningMethodRS256, accessClaims())); err == nil {
+		t.Fatal("verified with no JWKS")
 	}
 }
