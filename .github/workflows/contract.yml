@@ -1,0 +1,60 @@
+name: Contract
+
+# The SDK against a real maintainerd-auth (ECO-027, TST-021 case 6), with the
+# README's marked snippets (ECO-026): contract/up.sh starts the published auth
+# image pinned by digest in contract/compose.yml (Postgres 17, Redis 7), seeds it
+# through first-run setup and the management API (a tenant, an API, m2m,
+# private_key_jwt and SPA clients, a user) with credentials generated for this
+# run, and exports the MAINTAINERD_CONTRACT_* variables. No repository secrets.
+#
+# Nightly as well as on PRs, so a flaky or broken run surfaces before the next PR.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: Contract (live auth)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      # contract/seed.mjs (Node built-ins only).
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+
+      - name: Start and seed maintainerd-auth
+        run: contract/up.sh "$GITHUB_ENV"
+
+      - name: Contract tests and README snippets
+        env:
+          # Fails the run if the variables went missing and the tests skipped.
+          MAINTAINERD_CONTRACT_REQUIRED: "1"
+        run: go test -race -count=1 -v -run 'TestContractAgainstLiveAuth|TestReadmeSnippets' .
+
+      - name: Auth logs
+        if: ${{ failure() }}
+        run: DB_PASSWORD=unused docker compose -f contract/compose.yml logs auth
+
+      - name: Stop
+        if: ${{ always() }}
+        run: contract/down.sh
