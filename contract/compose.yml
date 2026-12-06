@@ -1,0 +1,62 @@
+# A throwaway maintainerd-auth for the contract tests (ECO-027): the published
+# image, pinned by digest, on the Postgres 17 and Redis 7 images auth's own CI
+# uses. Configured like auth's test stacks (web/e2e/scripts/stack.sh): development
+# mode, http issuer on localhost, no TLS edge (the tests talk to the APIs only).
+#
+# Start it with contract/up.sh, which generates every key and password for the
+# run and passes them in through the environment. Nothing here is a secret.
+#
+# To move to a newer auth: take the `sha-<short>` tag's digest from Docker Hub
+# (`docker buildx imagetools inspect xreyc/maintainerd-auth:sha-<short>`).
+name: maintainerd-contract
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_USER: maintainerd
+      POSTGRES_DB: maintainerd
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U maintainerd -d maintainerd"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  auth:
+    # maintainerd-auth main @ 8170841 (edge, 2026-12-06).
+    image: xreyc/maintainerd-auth:sha-8170841@sha256:e5c8f08854abf2ac1521dfa06f3edbaecb443a5b3e5e0670979d407d6c47667d
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      APP_ENV: development
+      LOG_LEVEL: warn
+      # The OIDC issuer. http is accepted only for localhost in development.
+      APP_PUBLIC_HOSTNAME: http://localhost:8081
+      APP_PRIVATE_HOSTNAME: http://localhost:8080
+      APP_FRONTEND_CONSOLE_HOSTNAME: http://localhost:3000
+      APP_FRONTEND_IDENTITY_HOSTNAME: http://localhost:3001
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: maintainerd
+      DB_NAME: maintainerd
+      DB_SSLMODE: disable
+      REDIS_ADDR: redis:6379
+      # Generated per run by contract/up.sh.
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
+      HMAC_SECRET_KEY: ${HMAC_SECRET_KEY}
+      SETUP_BOOTSTRAP_TOKEN: ${SETUP_BOOTSTRAP_TOKEN}
+    ports:
+      - "127.0.0.1:8080:8080" # private API: setup and management
+      - "127.0.0.1:8081:8081" # public API: the issuer, OAuth and login
+      - "127.0.0.1:8082:8082" # management: /ready

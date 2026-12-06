@@ -14,3 +14,5 @@ coverage.*
 .DS_Store
 .idea/
 .vscode/
+contract/.env
+contract/.run
