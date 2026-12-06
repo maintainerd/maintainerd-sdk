@@ -80,6 +80,7 @@ fails the call with its own error; no anonymous request is sent.
     assertion, secret or response body.
 - **`auth.Discover`** resolves Auth's endpoints from its issuer (no hardcoding).
 
+<!-- snippet: readme/middleware -->
 ```go
 // protect an HTTP surface with system-Auth
 mux.Handle("/api/", client.Auth.Middleware(apiHandler))
@@ -118,6 +119,7 @@ that weakness silently. Declare a surface **exactly** (`Map.Exact`) wherever a s
 mixes privileges; keep the segment pair (`Map.Routes`) only where the whole segment
 genuinely is *"browse these, manage these"*.
 
+<!-- snippet: readme/authz -->
 ```go
 perms := authz.Map{
     Prefix: "/api/v1/",
@@ -245,21 +247,27 @@ workspace / published modules replace this for release.
 
 `contract_test.go` runs the SDK against a real maintainerd-auth: discovery, a
 `client_credentials` mint for an API audience, `Verifier` (issuer, audience,
-`ExpectedTenant`, plus wrong-audience and wrong-tenant refusals), introspection,
-revocation, and optionally `PrivateKeyJWT`. It skips unless
-`MAINTAINERD_CONTRACT_ISSUER` is set.
+`ExpectedTenant`, plus wrong-audience, wrong-issuer and wrong-tenant refusals),
+introspection, revocation, `PrivateKeyJWT`, and a user's token from the
+authorization code + PKCE flow (verified, `UserInfo`, and its ID token refused as
+an access token). `snippets_test.go` runs the Go blocks of this README marked
+`<!-- snippet: <name> -->`, held verbatim in that file (`TestReadmeSnippetsMatch`
+fails when the two drift). Both skip unless `MAINTAINERD_CONTRACT_ISSUER` is set;
+CI runs them on every PR and nightly (`.github/workflows/contract.yml`).
 
-In the console of a running auth, create an API, an `m2m` client linked to it, and
-note the tenant's UUID. Then:
+`contract/up.sh` starts the pinned auth image from `contract/compose.yml` (needs
+Docker, openssl and Node for `contract/seed.mjs`), seeds it through first-run
+setup and the management API with credentials generated for the run, and writes
+the variables to `contract/.env`:
 
 ```sh
-MAINTAINERD_CONTRACT_ISSUER=https://identity-api.auth.localhost \
-MAINTAINERD_CONTRACT_CLIENT_ID=… MAINTAINERD_CONTRACT_CLIENT_SECRET=… \
-MAINTAINERD_CONTRACT_AUDIENCE=urn:maintainerd:api:… \
-MAINTAINERD_CONTRACT_TENANT_ID=… \
-SSL_CERT_FILE=/path/to/local-ca.pem \
-go test -run Contract -v .
+contract/up.sh
+set -a; . contract/.env; set +a
+go test -race -count=1 -run 'Contract|ReadmeSnippets' -v .
+contract/down.sh
 ```
 
-Add `MAINTAINERD_CONTRACT_PKJWT_CLIENT_ID` and `MAINTAINERD_CONTRACT_PKJWT_KEY_FILE`
-(the client's RSA private key PEM) to cover `private_key_jwt`.
+To use your own auth instead, create an API, an `m2m` client linked to it, and
+note the tenant's UUID, then set `MAINTAINERD_CONTRACT_ISSUER`, `_CLIENT_ID`,
+`_CLIENT_SECRET`, `_AUDIENCE` and `_TENANT_ID` (and `SSL_CERT_FILE` for a local
+CA). The doc comment of `TestContractAgainstLiveAuth` lists the optional ones.
