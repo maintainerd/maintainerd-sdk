@@ -4,10 +4,12 @@
 // services like storage), attaches identity (Credentials — the SigV4 analog),
 // and provides system-Auth (IAM) token verification.
 //
-// It deliberately does NOT expose the control plane (core's AgentGateway, the
-// docker runtime, orchestration). Those are internal wiring, not services an
+// It deliberately does NOT expose core's own control plane (core's AgentGateway,
+// the docker runtime, orchestration). Those are internal wiring, not services an
 // app consumes — exactly the AWS line where aws-sdk-go ships S3/DynamoDB
-// clients but not AWS's internal control plane.
+// clients but not AWS's internal control plane. Auth's gRPC surface is a
+// product service: with AuthAddr set, Authz asks its PDP and Control drives the
+// provisioning RPCs core makes (ECO-041).
 //
 //	client, _ := sdk.New(ctx, sdk.Config{
 //	    SecretAddr:   "secret.example:9092", // TLS with system roots by default
@@ -28,6 +30,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/maintainerd/sdk/auth"
+	"github.com/maintainerd/sdk/authz"
+	"github.com/maintainerd/sdk/control"
 	"github.com/maintainerd/sdk/secret"
 )
 
@@ -35,6 +39,7 @@ import (
 // are dialed; the rest stay nil.
 type Config struct {
 	SecretAddr   string // maintainerd-secret SecretService (e.g. "localhost:9092")
+	AuthAddr     string // maintainerd-auth gRPC: PDP and control plane (e.g. "auth.internal:50051")
 	AuthJWKSURL  string // system-Auth JWKS URL for token verification
 	AuthIssuer   string // required with AuthJWKSURL: auth's issuer (APP_PUBLIC_HOSTNAME)
 	AuthAudience string // required with AuthJWKSURL: this API's audience
@@ -42,6 +47,10 @@ type Config struct {
 	// Credentials attaches the caller's identity token to every request.
 	// Defaults to Anonymous.
 	Credentials Credentials
+	// AuthCredentials replaces Credentials on the AuthAddr connection. Auth's gRPC
+	// accepts only a token minted with no audience (aud == client_id), which is not
+	// the token another service accepts. Defaults to Credentials.
+	AuthCredentials Credentials
 
 	// TLS configures the transport (mTLS client certs, a private CA). Nil means TLS
 	// with the system roots: bearer tokens must never cross the wire in clear text.
@@ -57,8 +66,10 @@ type Config struct {
 // Client is the aggregate SDK entrypoint. Sub-clients are nil unless their
 // address (or the JWKS URL, for Auth) was configured.
 type Client struct {
-	Secret *secret.Client
-	Auth   *auth.Verifier
+	Secret  *secret.Client
+	Auth    *auth.Verifier
+	Authz   *authz.PDP      // with AuthAddr: auth's PDP
+	Control *control.Client // with AuthAddr: auth's control-plane services
 
 	conns []*grpc.ClientConn
 }
@@ -69,27 +80,41 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Credentials == nil {
 		cfg.Credentials = Anonymous{}
 	}
+	if cfg.AuthCredentials == nil {
+		cfg.AuthCredentials = cfg.Credentials
+	}
 	transport := credentials.NewTLS(cfg.TLS)
 	if cfg.Insecure {
 		transport = insecure.NewCredentials()
 	}
-	base := []grpc.DialOption{
-		grpc.WithTransportCredentials(transport),
-		// PerRPCCredentials (not an interceptor) so gRPC itself refuses to send the
-		// token over a plaintext channel unless Insecure was chosen.
-		grpc.WithPerRPCCredentials(perRPCCredentials{creds: cfg.Credentials, requireTLS: !cfg.Insecure}),
+	dialOpts := func(creds Credentials) []grpc.DialOption {
+		return append([]grpc.DialOption{
+			grpc.WithTransportCredentials(transport),
+			// PerRPCCredentials (not an interceptor) so gRPC itself refuses to send the
+			// token over a plaintext channel unless Insecure was chosen.
+			grpc.WithPerRPCCredentials(perRPCCredentials{creds: creds, requireTLS: !cfg.Insecure}),
+		}, cfg.DialOptions...)
 	}
-	base = append(base, cfg.DialOptions...)
 
 	cl := &Client{}
 	if cfg.SecretAddr != "" {
-		conn, err := grpc.NewClient(cfg.SecretAddr, base...)
+		conn, err := grpc.NewClient(cfg.SecretAddr, dialOpts(cfg.Credentials)...)
 		if err != nil {
 			_ = cl.Close()
 			return nil, err
 		}
 		cl.conns = append(cl.conns, conn)
 		cl.Secret = secret.New(conn)
+	}
+	if cfg.AuthAddr != "" {
+		conn, err := grpc.NewClient(cfg.AuthAddr, dialOpts(cfg.AuthCredentials)...)
+		if err != nil {
+			_ = cl.Close()
+			return nil, err
+		}
+		cl.conns = append(cl.conns, conn)
+		cl.Authz = authz.NewPDP(conn)
+		cl.Control = control.New(conn)
 	}
 	if cfg.AuthJWKSURL != "" {
 		v, err := auth.NewVerifier(ctx, cfg.AuthJWKSURL, cfg.AuthIssuer, cfg.AuthAudience)

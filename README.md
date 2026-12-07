@@ -10,10 +10,13 @@ identity, and verifies system-Auth (IAM) tokens.
 The SDK exposes the services an app **consumes** — auth (verify), secret, and
 future ones (storage, database, …) — exactly the AWS line: `aws-sdk-go` ships
 S3/DynamoDB clients, **not** AWS's internal control plane. So the SDK does **not**
-contain core's AgentGateway, the docker runtime, orchestration, or setup — those
+contain core's AgentGateway, the docker runtime, or orchestration — those
 are internal wiring that lives in the consuming service (e.g. the agent) or in
 the internal [`maintainerd-kit`](https://github.com/maintainerd/maintainerd-kit),
-never here.
+never here. Auth's gRPC surface is a product service, so the SDK does cover it:
+the PDP for every platform service, and the bootstrap and provisioning RPCs core
+makes as auth's control-plane client
+([below](#auths-pdp-and-control-plane)).
 
 Two distinct concerns, kept separate:
 
@@ -218,16 +221,95 @@ unconfigured in development → `DevOpen` with a loud banner naming every disabl
 guard; unconfigured anywhere else → `Unavailable` (503 / `codes.Unavailable`). There
 is no fourth rung where a partial configuration guesses.
 
+### Auth's PDP and control plane
+
+With `AuthAddr` set, `sdk.New` dials maintainerd-auth's gRPC listener (`:50051`)
+and fills `client.Authz` (the PDP) and `client.Control` (the control-plane
+services core drives, `docs/integration/core.md` in maintainerd-auth). The typed
+stubs are auth's published module `github.com/maintainerd/maintainerd-auth/api`
+(ECO-040).
+
+- **Token.** Auth's gRPC accepts only a token minted **with no audience**
+  (`aud == client_id`), from a client linked to a service (`svc` claim). That is
+  not the token another service accepts, so `AuthCredentials` replaces
+  `Credentials` on this connection.
+- **Transport.** With the control plane on (`CONTROL_PLANE_ENABLED`, which
+  `ServiceService`, `TenantService` and the rest need), auth requires mutual TLS:
+  put core's client certificate in `TLS`.
+
+<!-- snippet: readme/pdp -->
+```go
+// core's control token: no Audience, auth's gRPC accepts only aud == client_id
+control, err := sdk.PrivateKeyJWT(sdk.PrivateKeyJWTConfig{
+	TokenEndpoint: tokenEndpoint,
+	ClientID:      controlClientID, // EnsureControlClient's oauth_client_id
+	PrivateKeyPEM: controlKeyPEM,
+})
+if err != nil {
+	return false, "", err
+}
+client, err := sdk.New(ctx, sdk.Config{
+	AuthAddr:        authAddr, // e.g. "auth.internal:50051"
+	AuthCredentials: control,
+	TLS:             mtls, // core's client certificate: auth requires mutual TLS
+})
+if err != nil {
+	return false, "", err
+}
+defer client.Close()
+
+// the PDP: every error, ErrPDPUnavailable included, comes with a deny
+d, err := client.Authz.Authorize(ctx, "tenant:read", tenantMRN)
+if err != nil {
+	return false, "", err
+}
+
+// a control-plane RPC
+t, err := client.Control.Tenants.GetTenant(ctx, &authv1.GetTenantRequest{TenantId: tenantID})
+if err != nil {
+	return false, "", err
+}
+```
+
+- **PDP** (`authz.PDP`): `Authorize(ctx, action, resource)` asks about the
+  caller. `AuthorizeFor(ctx, authz.PrincipalUser, userUUID, action, resource)`
+  asks about another principal, which needs `policy:decision:query` on it. The
+  `Decision` carries `Allowed`, `Reason`, `PolicyVersion` and
+  `MatchedStatements`. **It fails closed:** every error returns a deny, and
+  gRPC `Unavailable` is `authz.ErrPDPUnavailable`.
+- **Policy bundle** (`authz.BundleSource`), for local evaluation:
+  `authz.NewBundleSource(client.Control.Services, authz.BundleSourceConfig{})`.
+  - `Run(ctx)` refreshes every 30 s, sending the last ETag so an unchanged
+    bundle costs a `not_modified`.
+  - Call `Refresh(ctx)` on the `iam.policy.updated`,
+    `iam.service.policy.assigned` and `iam.service.policy.removed` events.
+  - `Bundle()` serves the last good bundle for `MaxStale` (2 min by default)
+    after the last successful refresh, then returns `authz.ErrBundleStale`:
+    treat that as a deny.
+  - Auth serves `GetMyPolicyBundle` only with the control plane on (IAM-031).
+- **Control plane** (`control.Client`): one typed client per service.
+  - The services: `Setup`, `Tenants`, `TenantSettings`, `Services`, `APIs`,
+    `Permissions`, `Policies`, `Roles`, `Clients`, `WorkloadIdentity` and
+    `Introspection`.
+  - Errors are gRPC statuses. Retry only `Unavailable` and `ResourceExhausted`
+    (core.md §7 and §9).
+  - Bootstrap runs before core's control client exists. Use a client with no
+    `AuthCredentials`, and pass the setup token per call:
+    `client.Control.Setup.CreateTenant(control.WithSetupToken(ctx, bootstrapToken), req)`.
+
 ## Packages
 
 - `sdk` — the aggregate `Client`, `Config`, `Credentials`, token sources
   (`StaticToken`, `Anonymous`, `ClientCredentials`, `PrivateKeyJWT`)
 - `sdk/secret` — client for maintainerd-secret `SecretService`
+- `sdk/control` — typed clients for maintainerd-auth's control-plane gRPC services
+  (bootstrap and provisioning, for core), and `WithSetupToken`
 - `sdk/auth` — token verification, scope checks, HTTP middleware, OIDC discovery
 - `sdk/authz` — MRN-aware permission enforcement: the grant grammar, the
   exact-route / segment / method allowlist, the user-vs-service actor constraint,
   HTTP middleware + gRPC interceptors, the `Enforced`/`DevOpen`/`Unavailable` mode
-  ladder, and `DeclaredPermissions()`
+  ladder, and `DeclaredPermissions()`; plus auth's PDP (`PDP`) and the policy
+  bundle cache (`BundleSource`)
 - `sdk/mrn` — the `mrn:<service>:<tenant>:<project>:<resource-path>` parser and
   segment-aware matcher (wildcards never span a colon, so a grant for tenant `acme`
   can never reach `acmecorp`). stdlib-only
@@ -239,9 +321,10 @@ one call — `authz.SDKVerify(v)`.
 
 ## Multi-repo note
 
-The service clients wrap each service's generated stubs, consumed via local
-module replaces (see `go.mod`) while the suite develops side by side. A Go
-workspace / published modules replace this for release.
+The secret client wraps a copy of maintainerd-secret's generated stubs
+(`secret/internal`). Auth's stubs come from its published module
+`github.com/maintainerd/maintainerd-auth/api`, pinned in `go.mod` (a pseudo-version
+until auth tags its first `api/vX.Y.Z`; see the TODO there).
 
 ## Contract test
 
@@ -250,15 +333,20 @@ workspace / published modules replace this for release.
 `ExpectedTenant`, plus wrong-audience, wrong-issuer and wrong-tenant refusals),
 introspection, revocation, `PrivateKeyJWT`, and a user's token from the
 authorization code + PKCE flow (verified, `UserInfo`, and its ID token refused as
-an access token). `snippets_test.go` runs the Go blocks of this README marked
+an access token). `contract_grpc_test.go` runs `Authz`, `BundleSource` (with its
+ETag round trip) and `Control.Tenants` against auth's gRPC listener over mutual TLS
+with a `private_key_jwt` control token, and checks that an unreachable PDP is a
+deny. `snippets_test.go` runs the Go blocks of this README marked
 `<!-- snippet: <name> -->`, held verbatim in that file (`TestReadmeSnippetsMatch`
 fails when the two drift). Both skip unless `MAINTAINERD_CONTRACT_ISSUER` is set;
 CI runs them on every PR and nightly (`.github/workflows/contract.yml`).
 
 `contract/up.sh` starts the pinned auth image from `contract/compose.yml` (needs
-Docker, openssl and Node for `contract/seed.mjs`), seeds it through first-run
-setup and the management API with credentials generated for the run, and writes
-the variables to `contract/.env`:
+Docker, openssl and Node for `contract/seed.mjs`) with the control plane on and a
+throwaway CA, server and client certificate for its gRPC listener. It bootstraps
+auth over gRPC the way core does (`SetupService`, through `grpcurl` pinned by
+digest), then seeds the rest through the management API with credentials generated
+for the run, and writes the variables to `contract/.env`:
 
 ```sh
 contract/up.sh
@@ -270,4 +358,5 @@ contract/down.sh
 To use your own auth instead, create an API, an `m2m` client linked to it, and
 note the tenant's UUID, then set `MAINTAINERD_CONTRACT_ISSUER`, `_CLIENT_ID`,
 `_CLIENT_SECRET`, `_AUDIENCE` and `_TENANT_ID` (and `SSL_CERT_FILE` for a local
-CA). The doc comment of `TestContractAgainstLiveAuth` lists the optional ones.
+CA). The doc comment of `TestContractAgainstLiveAuth` lists the optional ones, and
+that of `TestContractPDPAndControlPlane` the gRPC ones.
