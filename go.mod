@@ -6,7 +6,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	// TODO(ECO-040): pseudo-version of maintainerd-auth PR #125 (branch gap-g5-protos). Bump to the
 	// first api/vX.Y.Z tag once that PR merges and auth cuts a release.
-	github.com/maintainerd/maintainerd-auth/api v0.0.0-20261207004906-f059513a34aa
+	github.com/maintainerd/maintainerd-auth/api v0.0.0-20261207011655-d2ae12a75a31
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.12
 )
