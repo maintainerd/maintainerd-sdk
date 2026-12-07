@@ -56,7 +56,16 @@ services:
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
       HMAC_SECRET_KEY: ${HMAC_SECRET_KEY}
       SETUP_BOOTSTRAP_TOKEN: ${SETUP_BOOTSTRAP_TOKEN}
+      # gRPC with the control plane (ECO-041), as core runs it: mutual TLS with
+      # a CA, server and client certificate up.sh generates for the run.
+      CONTROL_PLANE_ENABLED: "true"
+      GRPC_TLS_CERT_FILE: /tls/server.pem
+      GRPC_TLS_KEY_FILE: /tls/server-key.pem
+      GRPC_CLIENT_CA_FILE: /tls/ca.pem
+    volumes:
+      - ${CONTRACT_TLS_DIR}:/tls:ro
     ports:
       - "127.0.0.1:8080:8080" # private API: setup and management
       - "127.0.0.1:8081:8081" # public API: the issuer, OAuth and login
       - "127.0.0.1:8082:8082" # management: /ready
+      - "127.0.0.1:50051:50051" # gRPC: PDP and control plane, mutual TLS
