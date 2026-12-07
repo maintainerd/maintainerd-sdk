@@ -3,6 +3,7 @@ package sdk_test
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	authv1 "github.com/maintainerd/maintainerd-auth/api/gen/maintainerd/auth/v1"
 	"google.golang.org/grpc"
 
 	sdk "github.com/maintainerd/sdk"
@@ -75,6 +77,43 @@ func readmeAuthz(ctx context.Context, jwksURL, issuer, audience, appEnv string, 
 	}
 	// end snippet
 	return guard, err
+}
+
+func readmePDP(ctx context.Context, authAddr, tokenEndpoint, controlClientID string, controlKeyPEM []byte,
+	mtls *tls.Config, tenantID, tenantMRN string) (bool, string, error) {
+	// snippet: readme/pdp
+	// core's control token: no Audience, auth's gRPC accepts only aud == client_id
+	control, err := sdk.PrivateKeyJWT(sdk.PrivateKeyJWTConfig{
+		TokenEndpoint: tokenEndpoint,
+		ClientID:      controlClientID, // EnsureControlClient's oauth_client_id
+		PrivateKeyPEM: controlKeyPEM,
+	})
+	if err != nil {
+		return false, "", err
+	}
+	client, err := sdk.New(ctx, sdk.Config{
+		AuthAddr:        authAddr, // e.g. "auth.internal:50051"
+		AuthCredentials: control,
+		TLS:             mtls, // core's client certificate: auth requires mutual TLS
+	})
+	if err != nil {
+		return false, "", err
+	}
+	defer client.Close()
+
+	// the PDP: every error, ErrPDPUnavailable included, comes with a deny
+	d, err := client.Authz.Authorize(ctx, "tenant:read", tenantMRN)
+	if err != nil {
+		return false, "", err
+	}
+
+	// a control-plane RPC
+	t, err := client.Control.Tenants.GetTenant(ctx, &authv1.GetTenantRequest{TenantId: tenantID})
+	if err != nil {
+		return false, "", err
+	}
+	// end snippet
+	return d.Allowed, t.GetTenant().GetName(), nil
 }
 
 var snippetMarker = regexp.MustCompile("(?s)<!-- snippet: (\\S+) -->\n```go\n(.*?)```")
