@@ -56,7 +56,7 @@ jobs:
 
       - name: Auth logs
         if: ${{ failure() }}
-        run: DB_PASSWORD=unused CONTRACT_TLS_DIR=unused docker compose -f contract/compose.yml logs auth
+        run: DB_PASSWORD=unused CONTRACT_TLS_DIR="$PWD/contract/.run/tls" docker compose -f contract/compose.yml logs auth
 
       - name: Stop
         if: ${{ always() }}
